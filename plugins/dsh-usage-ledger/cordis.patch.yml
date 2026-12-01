@@ -1,0 +1,8 @@
+- insert:
+    - id: usage-ledger
+      name: dsh-usage-ledger
+      config:
+        path: '~/.dsh/usage/token-ledger.jsonl'
+        includeSubagents: true
+        includeZeroTurns: false
+        log: true

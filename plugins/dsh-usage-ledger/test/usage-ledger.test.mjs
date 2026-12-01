@@ -1,0 +1,576 @@
+/**
+ * Unit tests for dsh-usage-ledger: drive `apply()` with a fake cordis context and
+ * synthetic durable Session events, then read the ledger file back.
+ *
+ * Run with: node --test test/
+ */
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { apply, name } from '../lib/index.js'
+
+/** Build a fake cordis context that records the session/event handler and the projection. */
+function fakeContext() {
+  const projections = []
+  const ctx = {
+    handlers: [],
+    on(type, handler) {
+      this.handlers.push({ type, handler })
+    },
+    sessionProjections: {
+      register(definition) {
+        projections.push(definition)
+        return () => {}
+      },
+    },
+    projections,
+  }
+  return ctx
+}
+
+/** The single projection the plugin registered. */
+function projectionOf(ctx) {
+  assert.equal(ctx.projections.length, 1)
+  return ctx.projections[0]
+}
+
+/** Fold events through a projection definition, the way the registry does. */
+function fold(definition, events, state = definition.init({}, 0)) {
+  let next = state
+  for (const event of events) next = definition.apply(next, event)
+  return next
+}
+
+/** One session-like object; must be stable per session so the WeakMap reuses state. */
+function fakeSession(id = 'session-1', extra = {}) {
+  return { id, header: { cwd: 'E:\\cc', ...extra } }
+}
+
+/** Dispatch one event through the plugin's handler. */
+function emit(ctx, session, event) {
+  for (const entry of ctx.handlers) {
+    if (entry.type === 'session/event') entry.handler(session, event)
+  }
+}
+
+/** Read every ledger line of one file. */
+function readLedger(path) {
+  if (!existsSync(path)) return []
+  return readFileSync(path, 'utf8')
+    .split('\n')
+    .filter((line) => line.trim().length > 0)
+    .map((line) => JSON.parse(line))
+}
+
+const usage = (inputTokens, outputTokens, extra = {}) => ({ inputTokens, outputTokens, ...extra })
+const turnStart = (turn) => ({ type: 'turn/start', time: 1000, data: { turn } })
+// `turn/end` carries a TurnEndReasonMap value: an object keyed by `kind`.
+const turnEnd = (turn, reason = 'completed') => ({ type: 'turn/end', time: 2500, data: { turn, reason: { kind: reason } } })
+// Same event with an explicit wall-clock time, for effective-dated price tests.
+const turnEndAt = (turn, time, reason = 'completed') => ({ type: 'turn/end', time, data: { turn, reason: { kind: reason } } })
+const stepStart = (turn, step) => ({ type: 'step/start', time: 1100, data: { turn, step } })
+const stepEnd = (turn, step) => ({ type: 'step/end', time: 2400, data: { turn, step } })
+const assistantMessage = (turn, step, values, source = { provider: 'local-proxy', model: 'deepseek-v4.1-flash' }) => ({
+  type: 'assistant/message',
+  time: 2400,
+  data: { turn, step, usage: values, message: { source } },
+})
+const usageStream = (values) => [{ type: 'chunk', chunk: { type: 'usage', usage: values } }]
+
+test('plugin keeps its public cordis shape', () => {
+  assert.equal(name, 'usage-ledger')
+  assert.equal(typeof apply, 'function')
+})
+
+test('one turn with two steps becomes one JSONL line with summed buckets', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'nested', 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, { path: ledger, log: false })
+    const session = fakeSession()
+    emit(ctx, session, turnStart(1))
+    emit(ctx, session, stepStart(1, 1))
+    emit(ctx, session, assistantMessage(1, 1, usage(100, 10, { cacheReadTokens: 900, cacheWriteTokens: 5, reasoningTokens: 4 })))
+    emit(ctx, session, stepEnd(1, 1))
+    emit(ctx, session, stepStart(1, 2))
+    emit(ctx, session, assistantMessage(1, 2, usage(40, 7)))
+    emit(ctx, session, stepEnd(1, 2))
+    emit(ctx, session, turnEnd(1))
+
+    const lines = readLedger(ledger)
+    assert.equal(lines.length, 1)
+    const [record] = lines
+    assert.equal(record.session, 'session-1')
+    assert.equal(record.cwd, 'E:\\cc')
+    assert.equal(record.turn, 1)
+    assert.equal(record.reason, 'completed')
+    assert.deepEqual(record.routes, ['local-proxy/deepseek-v4.1-flash'])
+    assert.deepEqual(record.tokens, {
+      uncachedInput: 140,
+      cacheRead: 900,
+      cacheWrite: 5,
+      output: 17,
+      reasoning: null,
+      total: 1062,
+    })
+    assert.equal(record.cost, null)
+    assert.equal(record.durationMs, 1500)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a retried attempt replaces the earlier sample instead of adding to it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, { path: ledger, log: false })
+    const session = fakeSession()
+    emit(ctx, session, turnStart(2))
+    emit(ctx, session, stepStart(2, 1))
+    emit(ctx, session, { type: 'assistant/attempt', time: 1200, data: { turn: 2, step: 1, stream: usageStream(usage(500, 0)) } })
+    emit(ctx, session, { type: 'llm/retry-started', time: 1300, data: { turn: 2, step: 1 } })
+    emit(ctx, session, assistantMessage(2, 1, usage(60, 8)))
+    emit(ctx, session, stepEnd(2, 1))
+    emit(ctx, session, turnEnd(2))
+
+    const [record] = readLedger(ledger)
+    assert.deepEqual(record.tokens, { uncachedInput: 60, cacheRead: 0, cacheWrite: 0, output: 8, reasoning: null, total: 68 })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('an attempt sample is replaced by the assembled message of the same step', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, { path: ledger, log: false })
+    const session = fakeSession()
+    emit(ctx, session, turnStart(3))
+    emit(ctx, session, stepStart(3, 1))
+    emit(ctx, session, { type: 'assistant/attempt', time: 1200, data: { turn: 3, step: 1, stream: usageStream(usage(800, 300)) } })
+    emit(ctx, session, assistantMessage(3, 1, usage(820, 310)))
+    emit(ctx, session, turnEnd(3))
+
+    const [record] = readLedger(ledger)
+    assert.deepEqual(record.tokens, { uncachedInput: 820, cacheRead: 0, cacheWrite: 0, output: 310, reasoning: null, total: 1130 })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('usage carried only by the final stream chunk is still counted', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, { path: ledger, log: false })
+    const session = fakeSession()
+    emit(ctx, session, turnStart(4))
+    emit(ctx, session, {
+      type: 'assistant/message',
+      time: 2000,
+      data: { turn: 4, step: 1, message: { source: { provider: 'deepseek-account', model: 'deepseek-flash' } }, stream: usageStream(usage(12, 3)) },
+    })
+    emit(ctx, session, turnEnd(4))
+
+    const [record] = readLedger(ledger)
+    assert.deepEqual(record.routes, ['deepseek-account/deepseek-flash'])
+    assert.equal(record.tokens.total, 15)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('malformed usage is ignored rather than guessed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, { path: ledger, log: false })
+    const session = fakeSession()
+    emit(ctx, session, turnStart(5))
+    emit(ctx, session, assistantMessage(5, 1, { inputTokens: -1, outputTokens: 5 }))
+    emit(ctx, session, assistantMessage(5, 2, { inputTokens: '7', outputTokens: 5 }))
+    emit(ctx, session, assistantMessage(5, 3, { inputTokens: 5, outputTokens: 5, cacheReadTokens: null }))
+    emit(ctx, session, turnEnd(5))
+    assert.deepEqual(readLedger(ledger), [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('cost is computed from per-million prices for a single-route turn', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, {
+      path: ledger,
+      log: false,
+      prices: {
+        'local-proxy/deepseek-v4.1-flash': { input: 1, cacheRead: 0.1, cacheWrite: 1.25, output: 2, currency: 'CNY' },
+      },
+    })
+    const session = fakeSession()
+    emit(ctx, session, turnStart(6))
+    emit(ctx, session, assistantMessage(6, 1, usage(1_000_000, 500_000, { cacheReadTokens: 2_000_000, cacheWriteTokens: 0 })))
+    emit(ctx, session, turnEnd(6))
+
+    const [record] = readLedger(ledger)
+    // 1M input * 1 + 2M cacheRead * 0.1 + 0 * 1.25 + 0.5M output * 2 = 1 + 0.2 + 0 + 1 = 2.2
+    assert.deepEqual(record.cost, { amount: 2.2, currency: 'CNY' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('cost stays null for an unknown route and for a multi-route turn', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, { path: ledger, log: false, prices: { 'local-proxy/deepseek-v4.1-flash': { input: 1, cacheRead: 1, cacheWrite: 1, output: 1 } } })
+    const session = fakeSession()
+    emit(ctx, session, turnStart(7))
+    emit(ctx, session, assistantMessage(7, 1, usage(10, 1)))
+    emit(ctx, session, assistantMessage(7, 2, usage(10, 1), { provider: 'deepseek-account', model: 'deepseek-flash' }))
+    emit(ctx, session, turnEnd(7))
+    const [record] = readLedger(ledger)
+    assert.equal(record.cost, null)
+    assert.deepEqual(record.routes.sort(), ['deepseek-account/deepseek-flash', 'local-proxy/deepseek-v4.1-flash'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('subagent sessions are skipped when includeSubagents is false', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, { path: ledger, log: false, includeSubagents: false })
+    const main = fakeSession('main')
+    const sub = fakeSession('sub', { origin: 'subagent' })
+    for (const session of [main, sub]) {
+      emit(ctx, session, turnStart(1))
+      emit(ctx, session, assistantMessage(1, 1, usage(10, 1)))
+      emit(ctx, session, turnEnd(1))
+    }
+    const records = readLedger(ledger)
+    assert.equal(records.length, 1)
+    assert.equal(records[0].session, 'main')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a turn whose end does not match its start is not attributed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, { path: ledger, log: false })
+    const session = fakeSession()
+    emit(ctx, session, turnStart(8))
+    emit(ctx, session, assistantMessage(8, 1, usage(10, 1)))
+    emit(ctx, session, turnEnd(9))
+    assert.deepEqual(readLedger(ledger), [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('turn end reasons are recorded from their kind, and abort causes stay out', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, { path: ledger, log: false })
+    const session = fakeSession()
+    emit(ctx, session, turnStart(1))
+    emit(ctx, session, assistantMessage(1, 1, usage(10, 1)))
+    emit(ctx, session, { type: 'turn/end', time: 2000, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+    emit(ctx, session, turnStart(2))
+    emit(ctx, session, assistantMessage(2, 1, usage(10, 1)))
+    emit(ctx, session, { type: 'turn/end', time: 2600, data: { turn: 2, reason: 'interrupted' } })
+    const [first, second] = readLedger(ledger)
+    assert.equal(first.reason, 'aborted')
+    assert.equal(second.reason, 'interrupted')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('zero-token turns are dropped by default and kept on request', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  try {
+    const silent = join(dir, 'silent.jsonl')
+    const ctxA = fakeContext()
+    apply(ctxA, { path: silent, log: false })
+    const session = fakeSession()
+    emit(ctxA, session, turnStart(1))
+    emit(ctxA, session, turnEnd(1))
+    assert.deepEqual(readLedger(silent), [])
+
+    const loud = join(dir, 'loud.jsonl')
+    const ctxB = fakeContext()
+    apply(ctxB, { path: loud, log: false, includeZeroTurns: true })
+    const other = fakeSession()
+    emit(ctxB, other, turnStart(1))
+    emit(ctxB, other, turnEnd(1))
+    assert.equal(readLedger(loud).length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('configuration typos fail loudly instead of composing silently', () => {
+  assert.throws(() => apply(fakeContext(), { pth: 'x' }), /unknown config key "pth"/)
+  assert.throws(() => apply(fakeContext(), { path: 42 }), /config\.path/)
+  assert.throws(() => apply(fakeContext(), { log: 'yes' }), /config\.log/)
+  assert.throws(() => apply(fakeContext(), { prices: { 'a/b': { input: -1 } } }), /non-negative/)
+  assert.throws(() => apply(fakeContext(), { prices: { 'a/b': { cost: 1 } } }), /unknown price key/)
+})
+
+test('an unwritable ledger path does not break the turn', () => {
+  const ctx = fakeContext()
+  // A directory cannot be appended to as a file: the plugin logs once and stays quiet afterwards.
+  apply(ctx, { path: tmpdir(), log: false })
+  const session = fakeSession()
+  assert.doesNotThrow(() => {
+    emit(ctx, session, turnStart(1))
+    emit(ctx, session, assistantMessage(1, 1, usage(10, 1)))
+    emit(ctx, session, turnEnd(1))
+    emit(ctx, session, turnStart(2))
+    emit(ctx, session, assistantMessage(2, 1, usage(10, 1)))
+    emit(ctx, session, turnEnd(2))
+  })
+})
+
+test('the client-visible projection carries per-turn rows and running totals', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  try {
+    const ctx = fakeContext()
+    apply(ctx, {
+      path: join(dir, 'ledger.jsonl'),
+      log: false,
+      prices: { 'local-proxy/deepseek-v4.1-flash': { input: 1, cacheRead: 0.1, cacheWrite: 1.25, output: 2, currency: 'CNY' } },
+    })
+    const definition = projectionOf(ctx)
+    assert.equal(definition.key, 'usageLedger')
+    assert.equal(definition.stateVersion, 2)
+
+    const state = fold(definition, [
+      turnStart(1),
+      assistantMessage(1, 1, usage(1_000_000, 500_000, { cacheReadTokens: 2_000_000 })),
+      assistantMessage(1, 2, usage(0, 0)),
+      turnEnd(1, 'aborted'),
+      turnStart(2),
+      assistantMessage(2, 1, usage(30, 3)),
+      turnEnd(2),
+    ])
+
+    const view = definition.wire.view(state)
+    assert.equal(view.turns.length, 2)
+    const [first, second] = view.turns
+    assert.equal(first.turn, 1)
+    assert.equal(first.reason, 'aborted')
+    assert.deepEqual(first.routes, ['local-proxy/deepseek-v4.1-flash'])
+    // 1M input + 2M cacheRead + 0.5M output at 1 / 0.1 / 2 per million = 2.2
+    assert.deepEqual(first.cost, { amount: 2.2, currency: 'CNY' })
+    assert.equal(first.tokens.total, 3_500_000)
+    assert.equal(second.turn, 2)
+    // 30 input * 1 + 3 output * 2 per million = 0.000036
+    assert.deepEqual(second.cost, { amount: 0.000036, currency: 'CNY' })
+    assert.equal(view.totals.total, 3_500_033)
+
+    // A view is cached per state, so an unchanged fold never republishes.
+    assert.equal(definition.wire.view(state), view)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the projection state survives the JSON round-trip the cache checkpoints', () => {
+  const ctx = fakeContext()
+  apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false })
+  const definition = projectionOf(ctx)
+  const prefix = [turnStart(1), assistantMessage(1, 1, usage(100, 10)), turnEnd(1)]
+  const tail = [turnStart(2), assistantMessage(2, 1, usage(20, 2)), turnEnd(2)]
+
+  const direct = fold(definition, [...prefix, ...tail])
+  const checkpointed = JSON.parse(JSON.stringify(fold(definition, prefix)))
+  assert.deepEqual(definition.stateSchema.parse(checkpointed), fold(definition, prefix))
+  assert.deepEqual(definition.wire.view(fold(definition, tail, checkpointed)), definition.wire.view(direct))
+})
+
+test('the projection ignores unrelated events and other turns without republishing', () => {
+  const ctx = fakeContext()
+  apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false })
+  const definition = projectionOf(ctx)
+  const state = fold(definition, [turnStart(1), assistantMessage(1, 1, usage(10, 1))])
+
+  assert.equal(definition.apply(state, { type: 'step/start', time: 1, data: { turn: 1, step: 2 } }), state)
+  assert.equal(definition.apply(state, assistantMessage(99, 1, usage(5, 5))), state)
+  assert.equal(definition.apply(state, { type: 'tool/result', time: 2, data: { turn: 1 } }), state)
+
+  const closed = definition.apply(state, turnEnd(1))
+  assert.equal(closed.open, null)
+  assert.equal(definition.apply(closed, turnEnd(1)), closed)
+})
+
+test('the projection rejects corrupt cached state and a corrupt view', () => {
+  const ctx = fakeContext()
+  apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false })
+  const definition = projectionOf(ctx)
+  assert.throws(() => definition.stateSchema.parse({}), /state must be an object|totals must be an object/)
+  assert.throws(() => definition.stateSchema.parse({ totals: {}, turns: [], open: null }), /projection state\.totals\./)
+  assert.throws(
+    () =>
+      definition.stateSchema.parse({
+        totals: { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 },
+        turns: [{ turn: 'x' }],
+        open: null,
+      }),
+    /turns\[\]/,
+  )
+  assert.throws(() => definition.wire.viewSchema.parse({ totals: {}, turns: [] }), /view\.totals\.total/)
+})
+
+test('the projection keeps only the newest rows while totals accumulate', () => {
+  const ctx = fakeContext()
+  apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false })
+  const definition = projectionOf(ctx)
+  const events = []
+  for (let turn = 1; turn <= 25; turn += 1) {
+    events.push(turnStart(turn), assistantMessage(turn, 1, usage(10, 1)), turnEnd(turn))
+  }
+  const view = definition.wire.view(fold(definition, events))
+  assert.equal(view.turns.length, 20)
+  assert.equal(view.turns[0].turn, 6)
+  assert.equal(view.turns.at(-1).turn, 25)
+  assert.equal(view.totals.total, 25 * 11)
+})
+
+const route = 'local-proxy/deepseek-v4.1-flash'
+const period = (overrides = {}) => ({ input: 1, cacheRead: 1, cacheWrite: 1, output: 1, currency: 'CNY', ...overrides })
+
+test('each turn is priced by the period in force when that turn ended', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  try {
+    const ctx = fakeContext()
+    apply(ctx, {
+      path: join(dir, 'ledger.jsonl'),
+      log: false,
+      prices: {
+        [route]: [
+          period({ from: '2026-01-01', input: 1, output: 1 }),
+          period({ from: '2026-10-01', input: 10, output: 10 }),
+        ],
+      },
+    })
+    const definition = projectionOf(ctx)
+    const june = Date.parse('2026-06-01T00:00:00.000Z')
+    const october = Date.parse('2026-10-15T00:00:00.000Z')
+    const state = fold(definition, [
+      turnStart(1),
+      assistantMessage(1, 1, usage(1_000_000, 1_000_000)),
+      turnEndAt(1, june),
+      turnStart(2),
+      assistantMessage(2, 1, usage(1_000_000, 1_000_000)),
+      turnEndAt(2, october),
+    ])
+
+    const [first, second] = definition.wire.view(state).turns
+    assert.deepEqual(first.cost, { amount: 2, currency: 'CNY', priceFrom: '2026-01-01T00:00:00.000Z' })
+    assert.deepEqual(second.cost, { amount: 20, currency: 'CNY', priceFrom: '2026-10-01T00:00:00.000Z' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a price change reprices the same history because money lives in the view', () => {
+  const events = [turnStart(1), assistantMessage(1, 1, usage(1_000_000, 1_000_000)), turnEndAt(1, Date.parse('2026-06-01T00:00:00.000Z'))]
+  const viewWith = (input, output) => {
+    const ctx = fakeContext()
+    apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false, prices: { [route]: period({ input, output }) } })
+    const definition = projectionOf(ctx)
+    return definition.wire.view(fold(definition, events))
+  }
+
+  assert.equal(viewWith(1, 1).turns[0].cost.amount, 2)
+  // The same event log, a different price table: the row is repriced, not frozen.
+  assert.equal(viewWith(4, 4).turns[0].cost.amount, 8)
+})
+
+test('a turn that ended before the first period stays unpriced', () => {
+  const ctx = fakeContext()
+  apply(ctx, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    prices: { [route]: [period({ from: '2026-01-01' })] },
+  })
+  const definition = projectionOf(ctx)
+  const state = fold(definition, [
+    turnStart(1),
+    assistantMessage(1, 1, usage(1_000_000, 0)),
+    turnEndAt(1, Date.parse('2025-06-01T00:00:00.000Z')),
+  ])
+  assert.equal(definition.wire.view(state).turns[0].cost, null)
+})
+
+test('an until boundary closes a period', () => {
+  const ctx = fakeContext()
+  apply(ctx, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    prices: { [route]: [period({ from: '2026-01-01', until: '2026-07-01', input: 5, output: 5 })] },
+  })
+  const definition = projectionOf(ctx)
+  const at = (instant) =>
+    fold(definition, [turnStart(1), assistantMessage(1, 1, usage(1_000_000, 0)), turnEndAt(1, Date.parse(instant))])
+  assert.equal(definition.wire.view(at('2026-06-30T00:00:00.000Z')).turns[0].cost.amount, 5)
+  assert.equal(definition.wire.view(at('2026-07-01T00:00:00.000Z')).turns[0].cost, null)
+})
+
+test('the ledger line records the price period that priced it', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, {
+      path: ledger,
+      log: false,
+      prices: { [route]: [period({ from: '2026-01-01', input: 2, output: 2, currency: 'USD' })] },
+    })
+    const session = fakeSession()
+    emit(ctx, session, turnStart(1))
+    emit(ctx, session, assistantMessage(1, 1, usage(1_000_000, 500_000)))
+    emit(ctx, session, turnEndAt(1, Date.parse('2026-06-01T00:00:00.000Z')))
+
+    const [record] = readLedger(ledger)
+    // 1M input * 2 + 0.5M output * 2 per million = 2 + 1
+    assert.deepEqual(record.cost, { amount: 3, currency: 'USD', priceFrom: '2026-01-01T00:00:00.000Z' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('malformed price tables fail loudly instead of guessing', () => {
+  assert.throws(() => apply(fakeContext(), { prices: ['x'] }), /must be an object keyed/)
+  assert.throws(() => apply(fakeContext(), { prices: { [route]: [] } }), /at least one price period/)
+  assert.throws(
+    () => apply(fakeContext(), { prices: { [route]: [{ from: '2026-01-01', until: '2026-01-01', ...period() }] } }),
+    /until must be later than/,
+  )
+  assert.throws(() => apply(fakeContext(), { prices: { [route]: [{ from: 'not-a-date', ...period() }] } }), /date string/)
+  assert.throws(() => apply(fakeContext(), { prices: { [route]: [{ input: 1, cacheRead: 0, cacheWrite: 0 }] } }), /output is required/)
+  assert.throws(() => apply(fakeContext(), { prices: { [route]: [{ ...period(), currency: '' }] } }), /currency/)
+})

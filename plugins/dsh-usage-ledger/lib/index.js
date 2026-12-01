@@ -1,0 +1,587 @@
+/**
+ * dsh-usage-ledger — per-Turn token + cost ledger for the DeepSeek Harness Host.
+ *
+ * Two halves share one fold of the durable `session/event` stream:
+ *
+ * - the `usageLedger` session projection (client-visible) carries the per-Turn
+ *   rows to the Web client, where this package's client half renders them under
+ *   the composer;
+ * - an append-only JSONL writer records the same rows for machine readers.
+ *
+ * Cost is priced by *effective time*: every Turn is priced with the price period
+ * that was in force when that Turn ended, so a price change reprices the history
+ * on the next publish instead of freezing one unit price forever. The projection
+ * keeps tokens only, and `wire.view` adds the money, which is why editing the
+ * price table reprices every row without replaying any session.
+ *
+ * @module dsh-usage-ledger
+ */
+
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join } from 'node:path'
+
+/** Cordis plugin name. */
+export const name = 'usage-ledger'
+
+/** The projection registry carries the client-visible rows; without it the fiber stays pending. */
+export const inject = ['sessionProjections']
+
+/** Client-visible projection key. The client half reads exactly this key. */
+const LEDGER_KEY = 'usageLedger'
+
+/** How many finished Turns the projection keeps. */
+const MAX_TURNS = 20
+
+/** Bumped when the state shape or fold semantics change; old checkpoints are discarded. */
+const STATE_VERSION = 2
+
+/** Currency assumed when a price period does not name one. */
+const DEFAULT_CURRENCY = 'CNY'
+
+/** Ledger defaults; a row of `cordis.patch.yml` overrides them. */
+const DEFAULTS = Object.freeze({
+  path: '~/.dsh/usage/token-ledger.jsonl',
+  includeSubagents: true,
+  includeZeroTurns: false,
+  log: true,
+  prices: undefined,
+})
+
+/** Accepted configuration keys, so a typo fails loudly instead of silently. */
+const CONFIG_KEYS = new Set(['path', 'includeSubagents', 'includeZeroTurns', 'log', 'prices'])
+
+/** Optional per-period keys, all expressed per 1,000,000 tokens. */
+const PRICE_KEYS = new Set(['from', 'until', 'input', 'cacheRead', 'cacheWrite', 'output', 'currency'])
+
+/** Whether a value is a safe non-negative integer token count. */
+function isCount(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+/** A safe non-negative integer, or null. */
+function asCount(value) {
+  return isCount(value) ? value : null
+}
+
+/** Whether a provider usage record carries the two required counts and no invalid optional ones. */
+function isUsage(usage) {
+  if (typeof usage !== 'object' || usage === null) return false
+  if (!isCount(usage.inputTokens) || !isCount(usage.outputTokens)) return false
+  for (const key of ['cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens', 'totalTokens']) {
+    if (usage[key] !== undefined && !isCount(usage[key])) return false
+  }
+  return true
+}
+
+/**
+ * The final `usage` chunk inside one durable Assistant stream.
+ *
+ * Mirrors `lastAssistantStreamChunk(stream, 'usage')` from `@deepseek-ai/dsh-llm`
+ * without importing it, so this package stays dependency-free.
+ * @param stream - compact stream records of one settlement.
+ * @returns the usage record, or undefined.
+ */
+function lastStreamUsage(stream) {
+  if (!Array.isArray(stream)) return undefined
+  for (let index = stream.length - 1; index >= 0; index -= 1) {
+    const record = stream[index]
+    if (record === null || typeof record !== 'object') continue
+    if (record.type !== 'chunk') continue
+    const chunk = record.chunk
+    if (chunk === null || typeof chunk !== 'object' || chunk.type !== 'usage') continue
+    return isUsage(chunk.usage) ? chunk.usage : undefined
+  }
+  return undefined
+}
+
+/**
+ * The provider usage one durable event settles.
+ * @param event - a `session/event` payload.
+ * @returns the usage record, or undefined when this event settles none.
+ */
+function usageOf(event) {
+  const data = event.data
+  if (typeof data !== 'object' || data === null) return undefined
+  if (event.type === 'assistant/message') {
+    return isUsage(data.usage) ? data.usage : lastStreamUsage(data.stream)
+  }
+  if (event.type === 'assistant/attempt') return lastStreamUsage(data.stream)
+  return undefined
+}
+
+/**
+ * The `turn/end` reason: a `TurnEndReasonMap` value keyed by `kind`,
+ * with a bare string tolerated for hand-written test events.
+ * @param event - the `turn/end` event.
+ * @returns the reason kind, or null when unreported.
+ */
+function reasonOf(event) {
+  const reason = event.data?.reason
+  if (typeof reason === 'string') return reason
+  if (typeof reason === 'object' && reason !== null && typeof reason.kind === 'string') return reason.kind
+  return null
+}
+
+/** The routed provider/model one assembled Assistant message reports. */
+function routeOf(event) {
+  const source = event.data?.message?.source
+  const provider = typeof source?.provider === 'string' && source.provider.length > 0 ? source.provider : undefined
+  const model = typeof source?.model === 'string' && source.model.length > 0 ? source.model : undefined
+  return provider !== undefined && model !== undefined ? `${provider}/${model}` : undefined
+}
+
+/** One Step's contribution: disjoint buckets plus reasoning when the provider reported it. */
+function bucketFrom(usage) {
+  return {
+    uncachedInput: usage.inputTokens,
+    cacheRead: usage.cacheReadTokens ?? 0,
+    cacheWrite: usage.cacheWriteTokens ?? 0,
+    output: usage.outputTokens,
+    reasoning: isCount(usage.reasoningTokens) ? usage.reasoningTokens : null,
+  }
+}
+
+/** Sum one Turn's Step buckets; reasoning stays null unless every Step reported it. */
+function sumStepValues(byStep) {
+  const steps = Object.values(byStep)
+  const totals = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 }
+  let reasoning = 0
+  let reasoningKnown = steps.length > 0
+  for (const bucket of steps) {
+    totals.uncachedInput += bucket.uncachedInput
+    totals.cacheRead += bucket.cacheRead
+    totals.cacheWrite += bucket.cacheWrite
+    totals.output += bucket.output
+    if (bucket.reasoning === null) reasoningKnown = false
+    else reasoning += bucket.reasoning
+  }
+  return { ...totals, reasoning: reasoningKnown ? reasoning : null }
+}
+
+/** Round a money figure to micro-units so the ledger stays readable. */
+function round6(value) {
+  return Math.round(value * 1e6) / 1e6
+}
+
+/**
+ * Resolve one instant from a price period boundary.
+ * @param value - epoch milliseconds or any `Date.parse`-able string.
+ * @param where - diagnostic prefix.
+ * @returns epoch milliseconds.
+ */
+function parseInstant(value, where) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && value.length > 0) {
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  throw new TypeError(`usage-ledger: ${where} must be epoch milliseconds or a date string such as "2026-11-01"`)
+}
+
+/**
+ * Validate one price period.
+ *
+ * A period is active for `from <= endedAt < until`; both boundaries accept
+ * epoch milliseconds or a date string. Omitting `from` starts at the epoch and
+ * omitting `until` runs to the end of time, so one flat entry keeps working.
+ * @param item - the raw period object.
+ * @param where - diagnostic prefix.
+ * @returns the normalized period.
+ */
+function normalizePeriod(item, where) {
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+    throw new TypeError(`usage-ledger: ${where} must be an object`)
+  }
+  for (const key of Object.keys(item)) {
+    if (!PRICE_KEYS.has(key)) throw new TypeError(`usage-ledger: unknown price key "${key}" in ${where}`)
+  }
+  const numbers = {}
+  for (const key of ['input', 'cacheRead', 'cacheWrite', 'output']) {
+    const value = item[key]
+    if (value === undefined) throw new TypeError(`usage-ledger: ${where}.${key} is required`)
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      throw new TypeError(`usage-ledger: ${where}.${key} must be a non-negative number`)
+    }
+    numbers[key] = value
+  }
+  const from = item.from === undefined ? 0 : parseInstant(item.from, `${where}.from`)
+  const until = item.until === undefined ? Infinity : parseInstant(item.until, `${where}.until`)
+  if (until <= from) throw new TypeError(`usage-ledger: ${where}.until must be later than ${where}.from`)
+  const currency = item.currency === undefined ? DEFAULT_CURRENCY : item.currency
+  if (typeof currency !== 'string' || currency.length === 0) {
+    throw new TypeError(`usage-ledger: ${where}.currency must be a non-empty string`)
+  }
+  return { from, until, input: numbers.input, cacheRead: numbers.cacheRead, cacheWrite: numbers.cacheWrite, output: numbers.output, currency }
+}
+
+/**
+ * Normalize the price table: route → one flat entry or a list of effective-dated periods.
+ * @param raw - `config.prices`.
+ * @returns route → periods sorted by `from`, or undefined when unconfigured.
+ */
+function normalizePrices(raw) {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new TypeError('usage-ledger: config.prices must be an object keyed by "provider/model"')
+  }
+  const table = new Map()
+  for (const [route, entry] of Object.entries(raw)) {
+    const list = Array.isArray(entry) ? entry : [entry]
+    if (list.length === 0) {
+      throw new TypeError(`usage-ledger: config.prices["${route}"] must contain at least one price period`)
+    }
+    const periods = list.map((item, index) =>
+      normalizePeriod(item, list.length === 1 ? `config.prices["${route}"]` : `config.prices["${route}"][${index}]`),
+    )
+    periods.sort((left, right) => left.from - right.from)
+    table.set(route, periods)
+  }
+  return table
+}
+
+/**
+ * The period in force at one instant.
+ * @param periods - sorted periods of one route.
+ * @param at - epoch milliseconds of the Turn end.
+ * @returns the winning period, or undefined when the instant falls outside the table.
+ */
+function periodFor(periods, at) {
+  let winner
+  for (const period of periods) {
+    if (period.from > at || at >= period.until) continue
+    if (winner === undefined || period.from > winner.from) winner = period
+  }
+  return winner
+}
+
+/**
+ * Cost of one Turn at its own end time, or null when it cannot be proven.
+ *
+ * A Turn spanning several routes has no single price; such Turns keep `cost: null`
+ * and rely on `routes` for a later, price-table-aware audit.
+ * @param routes - routes the Turn actually used.
+ * @param tokens - the Turn's summed buckets, `total` included.
+ * @param at - epoch milliseconds when the Turn ended, or null.
+ * @param prices - normalized price table.
+ * @returns `{ amount, currency, priceFrom? }`, or null.
+ */
+function costOf(routes, tokens, at, prices) {
+  if (prices === undefined || routes.length !== 1 || at === null) return null
+  const periods = prices.get(routes[0])
+  if (periods === undefined) return null
+  const period = periodFor(periods, at)
+  if (period === undefined) return null
+  const micro = (count, unit) => (count * unit) / 1_000_000
+  const amount = round6(
+    micro(tokens.uncachedInput, period.input) +
+      micro(tokens.cacheRead, period.cacheRead) +
+      micro(tokens.cacheWrite, period.cacheWrite) +
+      micro(tokens.output, period.output),
+  )
+  return {
+    amount,
+    currency: period.currency,
+    ...(period.from > 0 ? { priceFrom: new Date(period.from).toISOString() } : {}),
+  }
+}
+
+/** Validate and normalize the plugin configuration; unknown keys are a composition error. */
+function normalizeConfig(raw) {
+  const config = raw === undefined || raw === null ? {} : raw
+  if (typeof config !== 'object' || Array.isArray(config)) throw new TypeError('usage-ledger: config must be an object')
+  for (const key of Object.keys(config)) {
+    if (!CONFIG_KEYS.has(key)) throw new TypeError(`usage-ledger: unknown config key "${key}"`)
+  }
+  const merged = { ...DEFAULTS, ...config }
+  if (typeof merged.path !== 'string' || merged.path.length === 0) {
+    throw new TypeError('usage-ledger: config.path must be a non-empty string')
+  }
+  for (const key of ['includeSubagents', 'includeZeroTurns', 'log']) {
+    if (typeof merged[key] !== 'boolean') throw new TypeError(`usage-ledger: config.${key} must be a boolean`)
+  }
+  return { ...merged, prices: normalizePrices(merged.prices) }
+}
+
+/** Resolve the configured ledger path: `~` is the user home, relative paths live under it. */
+function resolveLedgerPath(input) {
+  if (input === '~') return homedir()
+  if (input.startsWith('~/') || input.startsWith('~\\')) return join(homedir(), input.slice(2))
+  return isAbsolute(input) ? input : join(homedir(), input)
+}
+
+/** The empty projection state. JSON-serializable: the cache checkpoints it. */
+function initState() {
+  return {
+    totals: { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: null, total: 0 },
+    turns: [],
+    open: null,
+  }
+}
+
+/** Fold one durable event into the ledger state; unchanged state keeps its reference. */
+function reduceLedger(state, event) {
+  const data = event.data
+  switch (event.type) {
+    case 'turn/start': {
+      const turn = asCount(data?.turn)
+      if (turn === null) return state
+      return { ...state, open: { turn, startedAt: asCount(event.time), byStep: {}, routes: [] } }
+    }
+    case 'llm/retry-started': {
+      const open = state.open
+      if (open === null) return state
+      if (asCount(data?.turn) !== open.turn) return state
+      const step = asCount(data?.step)
+      if (step === null || open.byStep[String(step)] === undefined) return state
+      const byStep = { ...open.byStep }
+      delete byStep[String(step)]
+      return { ...state, open: { ...open, byStep } }
+    }
+    case 'assistant/attempt':
+    case 'assistant/message': {
+      const open = state.open
+      if (open === null) return state
+      if (asCount(data?.turn) !== open.turn) return state
+      const step = asCount(data?.step)
+      if (step === null) return state
+      const usage = usageOf(event)
+      let next = state
+      if (usage !== undefined) {
+        next = { ...state, open: { ...open, byStep: { ...open.byStep, [String(step)]: bucketFrom(usage) } } }
+      }
+      if (event.type === 'assistant/message') {
+        const route = routeOf(event)
+        if (route !== undefined && !next.open.routes.includes(route)) {
+          next = { ...next, open: { ...next.open, routes: [...next.open.routes, route] } }
+        }
+      }
+      return next
+    }
+    case 'turn/end': {
+      const open = state.open
+      if (open === null) return state
+      if (asCount(data?.turn) !== open.turn) return state
+      const tokens = sumStepValues(open.byStep)
+      const total = tokens.uncachedInput + tokens.cacheRead + tokens.cacheWrite + tokens.output
+      if (total === 0) return { ...state, open: null }
+      const endedAt = asCount(event.time)
+      const row = {
+        turn: open.turn,
+        reason: reasonOf(event),
+        routes: open.routes,
+        tokens: { ...tokens, total },
+        endedAt,
+        durationMs:
+          open.startedAt === null || endedAt === null || endedAt < open.startedAt ? null : endedAt - open.startedAt,
+      }
+      return {
+        totals: {
+          uncachedInput: state.totals.uncachedInput + tokens.uncachedInput,
+          cacheRead: state.totals.cacheRead + tokens.cacheRead,
+          cacheWrite: state.totals.cacheWrite + tokens.cacheWrite,
+          output: state.totals.output + tokens.output,
+          reasoning: null,
+          total: state.totals.total + total,
+        },
+        turns: [...state.turns, row].slice(-MAX_TURNS),
+        open: null,
+      }
+    }
+    default:
+      return state
+  }
+}
+
+/** Validate a projection state (used for cache rows); unknown shapes must not survive. */
+function parseState(value) {
+  if (typeof value !== 'object' || value === null) throw new TypeError('usage-ledger: projection state must be an object')
+  const { totals, turns, open } = value
+  if (typeof totals !== 'object' || totals === null) throw new TypeError('usage-ledger: projection state.totals must be an object')
+  for (const key of ['uncachedInput', 'cacheRead', 'cacheWrite', 'output', 'total']) {
+    if (!isCount(totals[key])) throw new TypeError(`usage-ledger: projection state.totals.${key} must be a count`)
+  }
+  if (!Array.isArray(turns)) throw new TypeError('usage-ledger: projection state.turns must be an array')
+  for (const row of turns) {
+    if (typeof row !== 'object' || row === null || !isCount(row.turn)) {
+      throw new TypeError('usage-ledger: projection state.turns[] must carry a turn number')
+    }
+    if (typeof row.tokens !== 'object' || row.tokens === null || !isCount(row.tokens.total)) {
+      throw new TypeError('usage-ledger: projection state.turns[].tokens must carry a total')
+    }
+    if (row.endedAt !== null && !isCount(row.endedAt)) {
+      throw new TypeError('usage-ledger: projection state.turns[].endedAt must be a timestamp or null')
+    }
+  }
+  if (open !== null && (typeof open !== 'object' || !isCount(open.turn))) {
+    throw new TypeError('usage-ledger: projection state.open must be null or an open turn')
+  }
+  return value
+}
+
+/** Validate the client-visible view. */
+function parseView(value) {
+  if (typeof value !== 'object' || value === null) throw new TypeError('usage-ledger: view must be an object')
+  const { totals, turns } = value
+  if (typeof totals !== 'object' || totals === null || !isCount(totals.total)) {
+    throw new TypeError('usage-ledger: view.totals.total must be a count')
+  }
+  if (!Array.isArray(turns)) throw new TypeError('usage-ledger: view.turns must be an array')
+  for (const row of turns) {
+    if (typeof row !== 'object' || row === null || !isCount(row.turn)) {
+      throw new TypeError('usage-ledger: view.turns[] must carry a turn number')
+    }
+    if (row.cost !== undefined && row.cost !== null) {
+      if (typeof row.cost !== 'object' || typeof row.cost.amount !== 'number' || typeof row.cost.currency !== 'string') {
+        throw new TypeError('usage-ledger: view.turns[].cost must carry a numeric amount and a currency')
+      }
+    }
+  }
+  return value
+}
+
+/** The `usageLedger` projection definition for one plugin fiber. */
+function ledgerProjection(config) {
+  const views = new WeakMap()
+  return {
+    key: LEDGER_KEY,
+    stateVersion: STATE_VERSION,
+    stateSchema: { parse: parseState },
+    init: () => initState(),
+    apply: (state, event) => reduceLedger(state, event),
+    wire: {
+      viewSchema: { parse: parseView },
+      view: (state) => {
+        const cached = views.get(state)
+        if (cached !== undefined) return cached
+        // Money lives in the view, not in the state: editing the price table
+        // reprices every kept Turn without replaying a single event.
+        const turns = state.turns.map((row) => ({ ...row, cost: costOf(row.routes, row.tokens, row.endedAt, config.prices) }))
+        const value = { totals: state.totals, turns }
+        views.set(state, value)
+        return value
+      },
+    },
+  }
+}
+
+/**
+ * Append-only JSONL writer. It folds the same events independently of the
+ * projection registry so its rows never depend on projection timing.
+ */
+function createWriter(config, ledgerPath) {
+  const states = new WeakMap()
+  let writeFailureLogged = false
+
+  const writeLine = (record) => {
+    try {
+      mkdirSync(dirname(ledgerPath), { recursive: true })
+      appendFileSync(ledgerPath, `${JSON.stringify(record)}\n`, 'utf8')
+      return true
+    } catch (error) {
+      if (!writeFailureLogged) {
+        writeFailureLogged = true
+        console.log(`[usage-ledger] cannot append ${ledgerPath}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      return false
+    }
+  }
+
+  const fresh = () => ({ turn: null, startedAt: null, byStep: {}, routes: [] })
+
+  const flush = (session, state, event) => {
+    const turn = asCount(event.data?.turn)
+    const mismatched = state.turn !== null && turn !== state.turn
+    const tokens = sumStepValues(state.byStep)
+    const total = tokens.uncachedInput + tokens.cacheRead + tokens.cacheWrite + tokens.output
+    const endedAt = asCount(event.time)
+    const durationMs =
+      state.startedAt === null || endedAt === null || endedAt < state.startedAt ? null : endedAt - state.startedAt
+    const routes = state.routes
+    const header = session?.header
+    const origin = typeof header?.origin === 'string' ? header.origin : null
+    const isSubagent = origin === 'subagent'
+
+    state.turn = null
+    state.startedAt = null
+    state.byStep = {}
+    state.routes = []
+
+    if (mismatched) return
+    if (total === 0 && !config.includeZeroTurns) return
+    if (isSubagent && !config.includeSubagents) return
+
+    const row = {
+      at: endedAt === null ? new Date().toISOString() : new Date(endedAt).toISOString(),
+      session: typeof session?.id === 'string' ? session.id : null,
+      cwd: typeof header?.cwd === 'string' ? header.cwd : null,
+      origin,
+      turn,
+      reason: reasonOf(event),
+      routes,
+      tokens: { ...tokens, total },
+      cost: costOf(routes, { ...tokens, total }, endedAt, config.prices),
+      ...(durationMs === null ? {} : { durationMs }),
+    }
+    if (!writeLine(row)) return
+    if (config.log) {
+      const money = row.cost === null ? 'unpriced' : `${row.cost.amount} ${row.cost.currency}`
+      console.log(`[usage-ledger] turn ${turn ?? '?'} ${routes.length === 0 ? 'unknown route' : routes.join(',')} ${total} tok ${money}`)
+    }
+  }
+
+  return (session, event) => {
+    if (session === null || typeof session !== 'object') return
+    if (event === null || typeof event !== 'object') return
+    let state = states.get(session)
+    if (state === undefined) {
+      state = fresh()
+      states.set(session, state)
+    }
+    const data = event.data
+    switch (event.type) {
+      case 'turn/start':
+        state.turn = asCount(data?.turn)
+        state.startedAt = asCount(event.time)
+        state.byStep = {}
+        state.routes = []
+        return
+      case 'llm/retry-started':
+        if (asCount(data?.turn) === state.turn || state.turn === null) {
+          const step = asCount(data?.step)
+          if (step !== null) delete state.byStep[String(step)]
+        }
+        return
+      case 'assistant/attempt':
+      case 'assistant/message': {
+        if (state.turn !== null && asCount(data?.turn) !== state.turn) return
+        const step = asCount(data?.step)
+        if (step === null) return
+        const usage = usageOf(event)
+        if (usage !== undefined) state.byStep[String(step)] = bucketFrom(usage)
+        if (event.type === 'assistant/message') {
+          const route = routeOf(event)
+          if (route !== undefined && !state.routes.includes(route)) state.routes.push(route)
+        }
+        return
+      }
+      case 'turn/end':
+        flush(session, state, event)
+        return
+      default:
+        return
+    }
+  }
+}
+
+/**
+ * Function plugin: register the client-visible projection and the JSONL writer.
+ * @param ctx - cordis context of the plugin fiber.
+ * @param rawConfig - the row's `config` from the composed profile.
+ */
+export function apply(ctx, rawConfig) {
+  const config = normalizeConfig(rawConfig)
+  ctx.sessionProjections.register(ledgerProjection(config))
+  const write = createWriter(config, resolveLedgerPath(config.path))
+  ctx.on('session/event', write)
+}

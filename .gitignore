@@ -1,0 +1,23 @@
+# 依赖与缓存
+node_modules/
+.pnpm-store/
+*.log
+
+# 临时文件
+tmp*
+*.tmp
+.DS_Store
+Thumbs.db
+
+# 含凭据 / 会话内容 / 诊断材料的本机文件（不入库）
+dsh-431-cookie-bug.md
+fix-dsh-cookies.cmd
+trae-credits/
+reports/
+FA507UV-color-fix-20261017/
+tools/video-digest/
+workspace-scripts/
+# 本机工具与诊断材料（需要时再单独整理）
+tools/
+开始这里.md
+报告-后台优化.md
