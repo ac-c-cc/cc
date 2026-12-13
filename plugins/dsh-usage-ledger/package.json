@@ -1,7 +1,7 @@
 {
   "name": "dsh-usage-ledger",
   "version": "0.3.0",
-  "description": "Per-turn token ledger for DeepSeek Harness: one JSONL line per finished Turn plus a composer-dock cost pill priced by effective-dated price periods.",
+  "description": "DeepSeek Harness 的按轮 token 费用账本：每轮结束追加一行 JSONL（token 分桶、路由、结束原因、耗时、按生效价目折算的费用），并在输入框底边栏提供一个「费用」胶囊与逐轮明细面板。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
