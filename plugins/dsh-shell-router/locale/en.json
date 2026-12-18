@@ -1,0 +1,5 @@
+{
+  "meta": {
+    "description": "把 Windows 上的 Git Bash 和 PowerShell 变成一个带方言感知的 Shell 路由器：分类命令方言、按能力/身份/历史成功率排序候选 worker、执行后校验、失败就翻译命令降级换 worker 重试，并把每次路由的遥测折回排序与系统提示。Registers the bash tool over a dialect router and a shell_routes inspector."
+  }
+}
