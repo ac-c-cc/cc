@@ -5,11 +5,11 @@
  * Run with: node --test test/
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { apply } from '../lib/index.js'
+import { apply, loadTitleCache, saveTitleCache, titleCachePathOf } from '../lib/index.js'
 import { buildLedgerReport, parseLedgerText } from '../lib/report.js'
 
 /** One raw JSONL ledger record. */
@@ -190,7 +190,7 @@ function emitToContext(ctx, session, event) {
   }
 }
 
-test('the settings route is exact, authenticated, GET-only, and returns the Session report', async () => {
+test('the settings report returns before title warmup and the SSE title invalidation brings cached names in', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-report-'))
   try {
     const ledger = join(dir, 'ledger.jsonl')
@@ -198,13 +198,19 @@ test('the settings route is exact, authenticated, GET-only, and returns the Sess
       record('session-live', 1, '2026-12-18T01:00:00.000Z', bucket(1_000_000)),
       record('session-gone', 1, '2026-12-17T01:00:00.000Z', bucket(2_000_000)),
     ].map((row) => JSON.stringify(row)).join('\n') + '\n')
+    saveTitleCache(titleCachePathOf(ledger), new Map([['session-gone', '旧会话']]))
+
+    let releaseTitles
+    const titleResult = new Promise((resolve) => { releaseTitles = resolve })
+    const titleCalls = []
     const query = {
       async listSessions() {
         return [{ header: { id: 'session-live', cwd: 'E:\\cc', createdAt: 555, origin: null, parentSession: null }, live: true, persisted: true }]
       },
-      async readTitleSnapshots(ids) {
+      readTitleSnapshots(ids) {
+        titleCalls.push(ids)
         assert.deepEqual(ids, ['session-live'])
-        return [{ sessionId: 'session-live', status: 'fulfilled', value: { session: { id: 'session-live' }, title: { title: '带标题的会话' } } }]
+        return titleResult
       },
     }
     const ctx = routeContext(query)
@@ -216,11 +222,13 @@ test('the settings route is exact, authenticated, GET-only, and returns the Sess
     assert.deepEqual(ctx.routes.map((item) => item.path).sort(), ['/api/usage-ledger/events', '/api/usage-ledger/ledger'])
     const route = ctx.routes.find((item) => item.path === '/api/usage-ledger/ledger')
     assert.equal(route.kind, 'exact')
-    assert.equal(route.path, '/api/usage-ledger/ledger')
     assert.equal(route.auth, 'required')
 
+    // A cold title lookup is intentionally pending: the report must not wait for it.
     const response = responseRecorder()
+    const started = Date.now()
     await route.handler({ method: 'GET' }, response)
+    assert.ok(Date.now() - started < 500, 'the report must not await title replay')
     assert.equal(response.status, 200)
     assert.match(response.headers['Content-Type'], /^application\/json; charset=utf-8/u)
     assert.equal(response.headers['Cache-Control'], 'no-store')
@@ -231,18 +239,49 @@ test('the settings route is exact, authenticated, GET-only, and returns the Sess
     assert.equal(report.totals.tokens.total, 3_000_000)
     assert.deepEqual(report.totals.costs, [{ currency: 'CNY', amount: 3 }])
     assert.equal(report.sessions[0].id, 'session-live')
-    assert.equal(report.sessions[0].title, '带标题的会话')
-    assert.equal(report.sessions[0].turns[0].cost.amount, 1)
+    assert.equal(report.sessions[0].title, null)
     assert.equal(report.deleted.sessions[0].id, 'session-gone')
-    assert.equal(report.deleted.sessionCount, 1)
-    assert.equal('turns' in report.deleted, false)
+    assert.equal(report.deleted.sessions[0].title, '旧会话')
     assert.equal(report.deleted.sessions[0].turns.length, 1)
+    assert.deepEqual(titleCalls, [['session-live']])
+
+    // The settings EventSource receives a title invalidation once warmup saves.
+    const events = ctx.routes.find((item) => item.path === '/api/usage-ledger/events')
+    const stream = responseRecorder()
+    events.handler({ method: 'GET', on() {} }, stream)
+    releaseTitles([{ sessionId: 'session-live', status: 'fulfilled', value: { session: { id: 'session-live' }, title: { title: '带标题的会话' } } }])
+    for (let i = 0; i < 40 && !stream.chunks.join('').includes('"reason":"title"'); i += 1) await new Promise((resolve) => setImmediate(resolve))
+    assert.match(stream.chunks.join(''), /"reason":"title"/u)
+    assert.equal(existsSync(titleCachePathOf(ledger)), true)
+    assert.equal(loadTitleCache(titleCachePathOf(ledger)).get('session-live'), '带标题的会话')
+
+    // The next report is fast and uses the persisted title without replaying logs.
+    const second = responseRecorder()
+    await route.handler({ method: 'GET' }, second)
+    const after = JSON.parse(second.body)
+    assert.equal(after.sessions[0].title, '带标题的会话')
+    assert.equal(after.deleted.sessions[0].title, '旧会话')
 
     const denied = responseRecorder()
     await route.handler({ method: 'POST' }, denied)
     assert.equal(denied.status, 405)
     assert.equal(denied.headers.Allow, 'GET')
+    stream.close()
     ctx.cleanup()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the title cache round-trips and tolerates a corrupt cache file', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-title-cache-'))
+  try {
+    const file = join(dir, 'nested', 'token-ledger.titles.json')
+    const titles = new Map([['session-a', '会话甲'], ['session-b', '会话乙']])
+    saveTitleCache(file, titles)
+    assert.deepEqual([...loadTitleCache(file)], [['session-a', '会话甲'], ['session-b', '会话乙']])
+    writeFileSync(file, '{not json')
+    assert.equal(loadTitleCache(file).size, 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

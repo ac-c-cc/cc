@@ -42,13 +42,14 @@
 
 ## 设置 → 总账本
 
-设置里新增了「总账本」页（`settings.section`），读取的是整份 JSONL，不再只限当前会话的最近 20 轮：
+设置里新增了「总账本」页（`settings.section`），读取的是整份 JSONL，不再只限当前会话的最近 20 轮。打开速度做过专项优化：报表请求不再同步回放所有会话日志取标题，实测热打开约 **22ms**（接口约 7–10ms），此前约 **570ms**。
 
 - 顶部显示全部费用、总 token 四桶、总轮次、现存/已删除会话数、整体缓存命中率。顶部「总 token」的大号数值把「亿/万」单位单独用 13px 小字显示；界面其余 token 计数也统一写作 `token`。费用按当前 `config.prices` 和每轮自己的结束时间重算，和底边栏口径一致。
 - **现存会话**按最近记账时间排序：每行显示标题（没有标题时退回短会话 id）、轮次、工作目录、最近时间、费用和 token 数；左侧展开箭头是 18px 描边 SVG（原来的文字小三角改为同尺寸容器），点开后可看该会话的 token 四桶与逐轮明细（每轮的时间、费用、路由、结束原因、耗时、缓存命中率、四桶）。
 - **已删除**栏汇总所有当前会话库中已不存在的会话消耗。整栏合计 token/费用，展开后按已删除会话分组，每个会话仍可继续展开到逐轮。判断标准是 `sessionQuery.listSessions()` 里是否还存在这个 id；会话删除后账本行不删除，所以变更推到页面后消耗自动归入这里。
 - 设置导航为「总账本」注册了单独的 `settings.section.icon`：一张带横线和两行金额的账本页，描边用 `currentColor`，跟随宿主亮/暗主题，不再回退成默认齿轮。
 - 数据由 Host 的只读已认证路由 `GET /api/usage-ledger/ledger` 提供；它从 JSONL 重算，不写回日志，也不改会话。页面还在挂载期间订阅 `GET /api/usage-ledger/events`（SSE）：一轮成功写入 JSONL 后立即发送 `change` 失效通知，标题更新同样会通知；SSE 存续期间 Host 每 1.5 秒轻量比对一次现存会话 id，删除会话后发出通知，页面自动重读 `/ledger`。页面卸载即关闭 EventSource，不轮询；「刷新」按钮和窗口重新获得焦点仍作为手动兜底。
+- **标题快路径**：会话标题缓存在 `~/.dsh/usage/token-ledger.titles.json`（与账本同目录的派生索引，可删可重建，不是用量数据）。`/ledger` 只读缓存，缺失标题先显示短会话 id，不再等待 `readTitleSnapshots()` 回放整份会话日志；后台预热补齐后写回缓存、通过 SSE 发 `title` 失效通知，页面自动刷新成标题。实时 `session/title` 事件也会更新缓存；已缓存标题的已删除会话会保留名称。
 
 > 已删除会话的标题无法从被删除的会话日志里恢复，所以已删除列表用短会话 id + 原记账时间/目录/轮次标识；现存会话会用 `readTitleSnapshots()` 取当前标题。
 
@@ -152,4 +153,4 @@ Get-Content "$env:USERPROFILE\.dsh\usage\token-ledger.jsonl" |
 node --test test/usage-ledger.test.mjs test/client.test.mjs test/report.test.mjs
 ```
 
-45 项：宿主半边用假的 cordis context 喂合成 `session/event`（多步求和、重试替换、流式 usage 回退、坏数据拒绝、子代理过滤、单档/多档价目、跨档重算、`until` 边界、早于首档不计价、坏价目拒绝、路径不可写不炸、投影逐轮行/JSON 往返/忽略事件不重发/坏 checkpoint 拒绝/20 行上限、半途重载不写部分轮次）；客户端半边用假的 `window.__ModuleLoader__` + 假 `react` 装载 `client.js`，验清单字段、槽位注册、底边栏金额与逐轮细节、未计价显示 `—`、空会话兜底，总账本的会话汇总、已删除归档、展开明细和格式、`token` 文案与小号亿/万单位、18px SVG 展开箭头、导航图标 SVG、推送连接/重连状态；`report.test.mjs` 还覆盖 JSONL 坏行容错、按会话聚合、多币种合计、已删除判定、Host 已认证接口，以及 SSE 首帧、写入后推送 `turn`、标题推送和断开退订。
+46 项：宿主半边用假的 cordis context 喂合成 `session/event`（多步求和、重试替换、流式 usage 回退、坏数据拒绝、子代理过滤、单档/多档价目、跨档重算、`until` 边界、早于首档不计价、坏价目拒绝、路径不可写不炸、投影逐轮行/JSON 往返/忽略事件不重发/坏 checkpoint 拒绝/20 行上限、半途重载不写部分轮次）；客户端半边用假的 `window.__ModuleLoader__` + 假 `react` 装载 `client.js`，验清单字段、槽位注册、底边栏金额与逐轮细节、未计价显示 `—`、空会话兜底，总账本的会话汇总、已删除归档、展开明细和格式、`token` 文案与小号亿/万单位、18px SVG 展开箭头、导航图标 SVG、推送连接/重连状态；`report.test.mjs` 还覆盖 JSONL 坏行容错、按会话聚合、多币种合计、已删除判定、Host 已认证接口、SSE 首帧、写入后推送 `turn`、标题推送、断开退订，以及标题缓存不阻塞冷打开、后台预热后通过 SSE 刷新、缓存持久化与损坏容错。

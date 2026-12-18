@@ -17,7 +17,7 @@
  * @module dsh-usage-ledger
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { buildLedgerReport, parseLedgerText } from './report.js'
@@ -635,45 +635,152 @@ function sessionInfoOf(header) {
   return info
 }
 
+/** The persistent title index lives beside the JSONL ledger, never in the repo. */
+export function titleCachePathOf(ledgerPath) {
+  return join(dirname(ledgerPath), 'token-ledger.titles.json')
+}
+
+/** Load cached Session titles; an absent or malformed file is simply a cold cache. */
+export function loadTitleCache(filePath) {
+  const titles = new Map()
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    if (parsed?.version === 1 && typeof parsed.titles === 'object' && parsed.titles !== null && !Array.isArray(parsed.titles)) {
+      for (const [id, title] of Object.entries(parsed.titles)) {
+        if (typeof title === 'string' && title.trim().length > 0) titles.set(id, title.trim())
+      }
+    }
+  } catch {
+    // Cold or unreadable cache: the first fast report falls back to short ids while warming.
+  }
+  return titles
+}
+
+/** Atomically persist the title index; it is derived data, never authoritative usage data. */
+export function saveTitleCache(filePath, titles) {
+  try {
+    mkdirSync(dirname(filePath), { recursive: true })
+    const temp = filePath + '.tmp-' + String(process.pid) + '-' + String(Date.now())
+    const ordered = Object.fromEntries([...titles.entries()].sort((left, right) => left[0].localeCompare(right[0])))
+    writeFileSync(temp, JSON.stringify({ version: 1, titles: ordered }, null, 2) + '\n', 'utf8')
+    renameSync(temp, filePath)
+  } catch (error) {
+    console.log('[usage-ledger] cannot persist title cache: ' + (error instanceof Error ? error.message : String(error)))
+  }
+}
+
+/**
+ * Fill title gaps off the request path. The settings report never waits for
+ * full session-log replay just to obtain a heading; when titles arrive, the
+ * title event invalidates the open page through the existing SSE stream.
+ */
+export function createTitleWarmer(getQuery, titles, cachePath, onTitlesChanged) {
+  const pending = new Set()
+  let running = null
+
+  async function drain() {
+    try {
+      while (pending.size > 0) {
+        const query = getQuery()
+        if (query === undefined || query === null || typeof query.readTitleSnapshots !== 'function') {
+          pending.clear()
+          return
+        }
+        const ids = [...pending]
+        pending.clear()
+        let results
+        try {
+          results = await query.readTitleSnapshots(ids)
+        } catch {
+          return
+        }
+        let changed = false
+        for (const result of results) {
+          if (result?.status !== 'fulfilled') continue
+          const title = result.value?.title?.title
+          const id = result.sessionId ?? result.value?.session?.id
+          if (typeof id !== 'string' || typeof title !== 'string' || title.trim().length === 0) continue
+          const clean = title.trim()
+          if (titles.get(id) === clean) continue
+          titles.set(id, clean)
+          changed = true
+        }
+        if (changed) {
+          saveTitleCache(cachePath, titles)
+          try { onTitlesChanged?.() } catch {}
+        }
+      }
+    } finally {
+      running = null
+    }
+  }
+
+  return {
+    schedule(query, ids) {
+      let added = false
+      for (const id of ids) {
+        if (typeof id !== 'string' || titles.has(id) || pending.has(id)) continue
+        pending.add(id)
+        added = true
+      }
+      if (running === null && pending.size > 0) running = drain()
+      else if (!added && running === null) return Promise.resolve()
+      return running ?? Promise.resolve()
+    },
+  }
+}
+
+/** Warm titles for the current Session corpus without blocking plugin startup. */
+async function warmTitleCache(query, titles, warmer) {
+  if (query === undefined || query === null || typeof query.listSessions !== 'function') return
+  try {
+    const records = await query.listSessions()
+    const ids = records.map((record) => record?.header?.id).filter((id) => typeof id === 'string' && !titles.has(id))
+    if (ids.length > 0) warmer.schedule(query, ids)
+  } catch {
+    // The next report request retries; a title failure never blocks usage totals.
+  }
+}
+
 /**
  * Ask the Host for the Sessions that still exist and for their titles. Absence
  * from this set is what moves a Session's consumed tokens into the deleted bin.
  */
-async function readSessionContext(ctx) {
+async function readSessionContext(ctx, titles, titleWarmer) {
   const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : ctx.sessionQuery
   if (query !== undefined && query !== null && typeof query.listSessions === 'function') {
     try {
       const records = await query.listSessions()
       const activeSessionIds = new Set()
       const sessionInfo = new Map()
+      const missingTitles = []
       for (const record of records) {
         const header = record?.header
         const id = header?.id
         if (typeof id !== 'string' || id.length === 0) continue
         activeSessionIds.add(id)
-        sessionInfo.set(id, sessionInfoOf(header))
+        const info = sessionInfoOf(header)
+        const cached = titles.get(id)
+        if (typeof cached === 'string') info.title = cached
+        else missingTitles.push(id)
+        sessionInfo.set(id, info)
       }
-      if (typeof query.readTitleSnapshots === 'function' && activeSessionIds.size > 0) {
-        try {
-          const results = await query.readTitleSnapshots([...activeSessionIds])
-          for (const result of results) {
-            if (result?.status !== 'fulfilled') continue
-            const title = result.value?.title?.title
-            if (typeof title !== 'string' || title.trim().length === 0) continue
-            const id = result.sessionId ?? result.value?.session?.id
-            const info = sessionInfo.get(id)
-            if (info !== undefined) info.title = title
-          }
-        } catch {
-          // Titles are optional polish; activity totals remain available.
-        }
+      // Keep cached titles for Sessions that no longer exist so the deleted bin
+      // can still show their names after a deletion.
+      for (const [id, title] of titles) {
+        if (!sessionInfo.has(id)) sessionInfo.set(id, { title })
       }
+      // Never await full log replay here: a cold title cache is filled off the
+      // request path, then the SSE title invalidation refreshes the open page.
+      if (missingTitles.length > 0) titleWarmer?.schedule(query, missingTitles)
       return { activeSessionIds, sessionInfo }
     } catch {
       // Fall through to the lightweight directory scan below.
     }
   }
-  return { activeSessionIds: scanPersistedSessionIds(), sessionInfo: new Map() }
+  const sessionInfo = new Map()
+  for (const [id, title] of titles) sessionInfo.set(id, { title })
+  return { activeSessionIds: scanPersistedSessionIds(), sessionInfo }
 }
 
 function sendJson(response, status, payload) {
@@ -777,7 +884,7 @@ function createLedgerEventsRoute(hub) {
  * Every answer is recomputed from the durable JSONL and the active Session
  * corpus, so a deletion is visible on the next refresh without rewriting rows.
  */
-function createLedgerRoute(ctx, config, ledgerPath) {
+function createLedgerRoute(ctx, config, ledgerPath, titles, titleWarmer) {
   return {
     kind: 'exact',
     path: '/api/usage-ledger/ledger',
@@ -790,7 +897,7 @@ function createLedgerRoute(ctx, config, ledgerPath) {
       }
       try {
         const ledger = readLedgerFile(ledgerPath)
-        const { activeSessionIds, sessionInfo } = await readSessionContext(ctx)
+        const { activeSessionIds, sessionInfo } = await readSessionContext(ctx, titles, titleWarmer)
         const report = buildLedgerReport(ledger.rows, {
           activeSessionIds,
           sessionInfo,
@@ -817,17 +924,37 @@ export function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig)
   ctx.sessionProjections.register(ledgerProjection(config))
   const ledgerPath = resolveLedgerPath(config.path)
+  const titleCachePath = titleCachePathOf(ledgerPath)
+  const titles = loadTitleCache(titleCachePath)
   const changes = createLedgerChangeHub()
+  const titleWarmer = createTitleWarmer(
+    () => (typeof ctx.get === 'function' ? ctx.get('sessionQuery') : ctx.sessionQuery),
+    titles,
+    titleCachePath,
+    () => changes.publish('title'),
+  )
   const write = createWriter(config, ledgerPath, () => changes.publish('turn'))
   ctx.on('session/event', write)
-  ctx.on('session/event', (_session, event) => {
-    if (event?.type === 'session/title') changes.publish('title')
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'session/title') return
+    const id = session?.id
+    const title = event?.data?.title
+    if (typeof id === 'string' && typeof title === 'string' && title.trim().length > 0 && titles.get(id) !== title.trim()) {
+      titles.set(id, title.trim())
+      saveTitleCache(titleCachePath, titles)
+    }
+    changes.publish('title')
   })
+  void warmTitleCache(
+    typeof ctx.get === 'function' ? ctx.get('sessionQuery') : ctx.sessionQuery,
+    titles,
+    titleWarmer,
+  )
   ctx.inject?.(['webServer'], (webCtx) => {
     const webServer = webCtx.webServer
     if (webServer === undefined || typeof webServer.register !== 'function') return
     webCtx.effect(() => {
-      const disposeLedger = webServer.register(createLedgerRoute(ctx, config, ledgerPath))
+      const disposeLedger = webServer.register(createLedgerRoute(ctx, config, ledgerPath, titles, titleWarmer))
       const disposeEvents = webServer.register(createLedgerEventsRoute(changes))
       let disposed = false
       let lastSignature = null
