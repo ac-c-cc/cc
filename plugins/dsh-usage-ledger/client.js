@@ -25,6 +25,20 @@ window.__ModuleLoader__.load({
     const SETTINGS_ENTRY = Object.freeze({ id: 'usage-ledger', order: 80 })
     const LEDGER_URL = '/api/usage-ledger/ledger'
     const LEDGER_EVENTS_URL = '/api/usage-ledger/events'
+    /** Keep the three-character 刷新中 state visible long enough to register. */
+    const REFRESH_MIN_VISIBLE_MS = 520
+
+    /** Component-owned styles for hover/press/keyframes; unmounting the page removes them. */
+    const ledgerRefreshCss = [
+      '.dslx-refresh-btn { -webkit-tap-highlight-color: transparent; }',
+      '.dslx-refresh-btn:hover:not(:disabled) { background-color: var(--dsw-alias-interactive-bg-hover, #ffffff14); color: var(--dsw-alias-label-primary, #ededed); }',
+      '.dslx-refresh-btn:active:not(:disabled) { transform: scale(0.96); }',
+      '.dslx-refresh-btn:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #4c8dff); outline-offset: 2px; }',
+      '.dslx-refresh-btn[data-busy="true"] { background-color: var(--dsw-alias-interactive-bg-hover, #ffffff14); color: var(--dsw-alias-label-primary, #ededed); cursor: progress; }',
+      '.dslx-refresh-btn[data-busy="true"] .dslx-refresh-label { animation: dslx-refresh-breathe 900ms ease-in-out infinite; }',
+      '@keyframes dslx-refresh-breathe { 0%, 100% { opacity: 0.58; } 50% { opacity: 1; } }',
+      '@media (prefers-reduced-motion: reduce) { .dslx-refresh-btn { transition: none !important; } .dslx-refresh-btn:active:not(:disabled) { transform: none !important; } .dslx-refresh-btn[data-busy="true"] .dslx-refresh-label { animation: none; } }',
+    ].join('\n')
 
     /** Same layer the app's own fixed popovers use (masks sit at 1000/1001). */
     const PANEL_LAYER = 1100
@@ -153,9 +167,11 @@ window.__ModuleLoader__.load({
       title: { margin: 0, fontSize: '18px', lineHeight: '28px', fontWeight: 500 },
       subtitle: { margin: '4px 0 0', fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary, #8b8b8b)' },
       refresh: {
-        flexShrink: 0, height: '30px', padding: '0 12px', borderRadius: '8px',
+        flexShrink: 0, boxSizing: 'border-box', height: '30px', width: '50px', padding: '0 12px', borderRadius: '8px',
         border: '0.5px solid var(--dsw-alias-border-l2, #ffffff1f)', background: 'transparent',
-        color: 'var(--dsw-alias-label-secondary, #b4b4b4)', fontFamily, fontSize: '12px', cursor: 'pointer',
+        color: 'var(--dsw-alias-label-secondary, #b4b4b4)', fontFamily, fontSize: '12px', lineHeight: '18px',
+        textAlign: 'center', whiteSpace: 'nowrap', cursor: 'pointer',
+        transition: 'width 180ms cubic-bezier(0.2, 0, 0, 1), background-color 160ms ease, color 160ms ease, border-color 160ms ease, transform 120ms ease',
       },
       headerActions: { flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap', gap: '10px' },
       syncStatus: { display: 'inline-flex', alignItems: 'center', gap: '5px', color: 'var(--dsw-alias-label-tertiary, #8b8b8b)', fontSize: '12px', lineHeight: '18px', whiteSpace: 'nowrap' },
@@ -905,7 +921,10 @@ window.__ModuleLoader__.load({
       const error = state.error ?? null
       const expanded = props.expanded ?? {}
       const busy = phase === 'loading' || phase === 'refreshing'
-      const refreshLabel = phase === 'loading' ? '正在读取…' : phase === 'refreshing' ? '刷新中…' : phase === 'error' ? '重试' : '刷新'
+      const refreshLabel = phase === 'loading' ? '正在读取…' : phase === 'refreshing' ? '刷新中' : phase === 'error' ? '重试' : '刷新'
+      // Explicit widths make the two-character → three-character change animatable.
+      const refreshWidth = phase === 'refreshing' ? '62px' : phase === 'loading' ? '86px' : '50px'
+      const refreshStyle = Object.assign({}, ledgerStyles.refresh, { width: refreshWidth, opacity: busy ? 0.9 : 1 })
       const pushState = props.pushState ?? 'connecting'
       const pushLive = pushState === 'live'
       const pushLabel = pushLive
@@ -917,6 +936,7 @@ window.__ModuleLoader__.load({
             : '变更推送：连接中…'
       const pushDotColor = pushLive ? { color: 'var(--dsw-alias-state-success-primary, #32c48d)' } : null
       const children = [
+        h('style', { key: 'refresh-css' }, ledgerRefreshCss),
         h('div', { style: ledgerStyles.header, key: 'header' }, [
           h('div', { style: { minWidth: 0 }, key: 'heading' }, [
             h('h2', { style: ledgerStyles.title, key: 'title' }, '总账本'),
@@ -935,12 +955,15 @@ window.__ModuleLoader__.load({
             ]),
             h('button', {
               type: 'button',
-              style: ledgerStyles.refresh,
-              onClick: props.onRefresh,
+              className: 'dslx-refresh-btn',
+              style: refreshStyle,
+              onClick: () => { if (typeof props.onRefresh === 'function') props.onRefresh() },
               disabled: busy,
+              'aria-busy': busy,
+              'data-busy': busy ? 'true' : 'false',
               'data-usage-ledger-refresh': '',
               key: 'refresh',
-            }, refreshLabel),
+            }, h('span', { className: 'dslx-refresh-label', key: 'label' }, refreshLabel)),
           ]),
         ]),
       ]
@@ -1017,14 +1040,27 @@ window.__ModuleLoader__.load({
       const [expanded, setExpanded] = React.useState({})
       const [pushState, setPushState] = React.useState('connecting')
       const requestRef = React.useRef(0)
-      const load = React.useCallback(() => {
+      const holdRef = React.useRef(0)
+      const load = React.useCallback((minimumVisibleMs = 0) => {
         const sequence = requestRef.current + 1
+        const startedAt = Date.now()
+        const holdUntil = Math.max(startedAt + minimumVisibleMs, holdRef.current)
         requestRef.current = sequence
         setState((previous) => ({
           phase: previous.report === null ? 'loading' : 'refreshing',
           report: previous.report,
           error: null,
         }))
+        // The API can answer in a few milliseconds. Commit the result only once
+        // the three-character state has had time to paint (and its width transition run).
+        const commitWhenVisible = (update) => {
+          const remaining = holdUntil - Date.now()
+          const commit = () => {
+            if (requestRef.current === sequence) setState(update)
+          }
+          if (remaining > 0) window.setTimeout(commit, remaining)
+          else commit()
+        }
         if (typeof fetch !== 'function') {
           setState({ phase: 'error', report: null, error: '当前环境无法请求总账本。' })
           return
@@ -1043,17 +1079,21 @@ window.__ModuleLoader__.load({
               throw new Error(message)
             }
             if (payload === null || typeof payload !== 'object') throw new Error('总账本返回了无效数据。')
-            if (requestRef.current === sequence) setState({ phase: 'ready', report: payload, error: null })
+            commitWhenVisible({ phase: 'ready', report: payload, error: null })
           }),
         ).catch((error) => {
           if (requestRef.current !== sequence) return
-          setState((previous) => ({
+          commitWhenVisible((previous) => ({
             phase: previous.report === null ? 'error' : 'ready',
             report: previous.report,
             error: error instanceof Error ? error.message : String(error),
           }))
         })
       }, [])
+      const manualRefresh = React.useCallback(() => {
+        holdRef.current = Date.now() + REFRESH_MIN_VISIBLE_MS
+        load(REFRESH_MIN_VISIBLE_MS)
+      }, [load])
       React.useEffect(() => {
         load()
         if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
@@ -1115,7 +1155,7 @@ window.__ModuleLoader__.load({
           return next
         })
       }, [])
-      return h(LedgerSettingsView, { state, expanded, pushState, onRefresh: load, onToggle: toggle })
+      return h(LedgerSettingsView, { state, expanded, pushState, onRefresh: manualRefresh, onToggle: toggle })
     }
 
 

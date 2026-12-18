@@ -480,3 +480,52 @@ test('session disclosure uses a larger 18px stroke chevron instead of a tiny tex
   assert.equal(openIcons.length, 1)
   assert.equal(openIcons[0].props.children.props.children.props.d, 'M5 7.5l5 5 5-5')
 })
+
+test('the refresh button uses the three-character 刷新中 state and explicit animated widths', async () => {
+  const { module } = await loadClientHalf()
+  const view = module.__internals.LedgerSettingsView
+  const report = reportFixture()
+  const render = (phase) => {
+    const tree = view({
+      state: { phase, report, error: null },
+      expanded: {},
+      pushState: 'live',
+      onRefresh: () => {},
+      onToggle: () => {},
+    })
+    let button = null
+    let style = null
+    walkRendered(tree, (node) => {
+      if (node.props && node.props['data-usage-ledger-refresh'] !== undefined) button = node
+      if (node.type === 'style') style = node
+    })
+    return { tree, button, style }
+  }
+
+  const ready = render('ready')
+  assert.ok(ready.button)
+  assert.equal(ready.button.props.style.width, '50px')
+  assert.equal(ready.button.props.disabled, false)
+  assert.equal(ready.button.props.className, 'dslx-refresh-btn')
+  assert.equal(ready.button.props['data-busy'], 'false')
+  assert.equal(ready.button.props.children.props.className, 'dslx-refresh-label')
+  assert.equal(ready.button.props.children.props.children, '刷新')
+
+  const refreshing = render('refreshing')
+  assert.ok(refreshing.button)
+  assert.equal(refreshing.button.props.style.width, '62px')
+  assert.equal(refreshing.button.props.style.boxSizing, 'border-box')
+  assert.equal(refreshing.button.props.disabled, true)
+  assert.equal(refreshing.button.props['aria-busy'], true)
+  assert.equal(refreshing.button.props['data-busy'], 'true')
+  assert.equal(refreshing.button.props.children.props.children, '刷新中')
+  assert.notEqual(refreshing.button.props.children.props.children, '刷新中…')
+  assert.ok(refreshing.style)
+  const css = refreshing.style.props.children
+  assert.match(refreshing.button.props.style.transition, /^width 180ms cubic-bezier/)
+  assert.match(css, /@keyframes dslx-refresh-breathe/)
+  assert.match(css, /animation: dslx-refresh-breathe 900ms/)
+  assert.match(css, /dslx-refresh-btn:active:not\(:disabled\) \{ transform: scale\(0\.96\)/)
+  assert.match(css, /prefers-reduced-motion/)
+  assert.match(JSON.stringify(refreshing.tree), /"aria-busy":true/)
+})
