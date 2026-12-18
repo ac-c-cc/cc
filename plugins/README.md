@@ -1,5 +1,7 @@
 # plugins
 
+> 所属仓库：[ac-c-cc/cc](https://github.com/ac-c-cc/cc)
+
 DSH 本地插件按区域分目录维护；每个目录都是独立的 npm 包（`type: module`，带 `cordis.patch.yml`）。
 
 | 区域 | 插件 | 版本 | 入口/能力 |
