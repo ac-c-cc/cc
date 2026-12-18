@@ -1,0 +1,5 @@
+{
+  "meta": {
+    "description": "轻量且不绑定 DSH 版本的推理强度兼容层：发送请求前，把模型不支持的推理强度（如 auto）转换为该模型声明的默认档位，避免恢复会话时抛出 UNSUPPORTED_REASONING_EFFORT 错误。"
+  }
+}

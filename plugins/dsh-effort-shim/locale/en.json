@@ -1,0 +1,5 @@
+{
+  "meta": {
+    "description": "Minimal, version-lock-free effort shim for DeepSeek Harness: translates unsupported reasoning_effort values (e.g. 'auto') to the model's declared default before dispatch, so resume never throws UNSUPPORTED_REASONING_EFFORT. No engines.dsh constraint."
+  }
+}
