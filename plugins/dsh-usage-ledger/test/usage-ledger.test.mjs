@@ -287,6 +287,30 @@ test('a turn whose end does not match its start is not attributed', () => {
   }
 })
 
+test('a writer attached mid-turn waits for the next turn start instead of logging partial usage', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, { path: ledger, log: false })
+    const session = fakeSession()
+    // The hot reload happened after turn 4 started, so its earlier Steps are lost.
+    emit(ctx, session, assistantMessage(4, 1, usage(10, 1)))
+    emit(ctx, session, turnEnd(4))
+    assert.deepEqual(readLedger(ledger), [])
+
+    // A complete Turn seen after attachment is recorded in full.
+    emit(ctx, session, turnStart(5))
+    emit(ctx, session, assistantMessage(5, 1, usage(10, 1)))
+    emit(ctx, session, turnEnd(5))
+    const [record] = readLedger(ledger)
+    assert.equal(record.turn, 5)
+    assert.equal(record.tokens.total, 11)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('turn end reasons are recorded from their kind, and abort causes stay out', () => {
   const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
   const ledger = join(dir, 'ledger.jsonl')

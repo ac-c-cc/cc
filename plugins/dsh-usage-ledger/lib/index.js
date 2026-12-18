@@ -17,9 +17,10 @@
  * @module dsh-usage-ledger
  */
 
-import { appendFileSync, mkdirSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
+import { buildLedgerReport, parseLedgerText } from './report.js'
 
 /** Cordis plugin name. */
 export const name = 'usage-ledger'
@@ -469,7 +470,7 @@ function ledgerProjection(config) {
  * Append-only JSONL writer. It folds the same events independently of the
  * projection registry so its rows never depend on projection timing.
  */
-function createWriter(config, ledgerPath) {
+function createWriter(config, ledgerPath, onAppend) {
   const states = new WeakMap()
   let writeFailureLogged = false
 
@@ -487,7 +488,9 @@ function createWriter(config, ledgerPath) {
     }
   }
 
-  const fresh = () => ({ turn: null, startedAt: null, byStep: {}, routes: [] })
+  // A writer attached mid-Turn missed that Turn's earlier Steps. Wait for an
+  // explicit turn/start instead of logging an undercounted settlement.
+  const fresh = () => ({ active: false, turn: null, startedAt: null, byStep: {}, routes: [] })
 
   const flush = (session, state, event) => {
     const turn = asCount(event.data?.turn)
@@ -503,6 +506,7 @@ function createWriter(config, ledgerPath) {
     const isSubagent = origin === 'subagent'
 
     state.turn = null
+    state.active = false
     state.startedAt = null
     state.byStep = {}
     state.routes = []
@@ -524,6 +528,11 @@ function createWriter(config, ledgerPath) {
       ...(durationMs === null ? {} : { durationMs }),
     }
     if (!writeLine(row)) return
+    try {
+      onAppend?.(row)
+    } catch {
+      // A push notification failure must never break the durable ledger write.
+    }
     if (config.log) {
       const money = row.cost === null ? 'unpriced' : `${row.cost.amount} ${row.cost.currency}`
       console.log(`[usage-ledger] turn ${turn ?? '?'} ${routes.length === 0 ? 'unknown route' : routes.join(',')} ${total} tok ${money}`)
@@ -541,12 +550,14 @@ function createWriter(config, ledgerPath) {
     const data = event.data
     switch (event.type) {
       case 'turn/start':
+        state.active = true
         state.turn = asCount(data?.turn)
         state.startedAt = asCount(event.time)
         state.byStep = {}
         state.routes = []
         return
       case 'llm/retry-started':
+        if (!state.active) return
         if (asCount(data?.turn) === state.turn || state.turn === null) {
           const step = asCount(data?.step)
           if (step !== null) delete state.byStep[String(step)]
@@ -554,6 +565,7 @@ function createWriter(config, ledgerPath) {
         return
       case 'assistant/attempt':
       case 'assistant/message': {
+        if (!state.active) return
         if (state.turn !== null && asCount(data?.turn) !== state.turn) return
         const step = asCount(data?.step)
         if (step === null) return
@@ -566,6 +578,7 @@ function createWriter(config, ledgerPath) {
         return
       }
       case 'turn/end':
+        if (!state.active) return
         flush(session, state, event)
         return
       default:
@@ -574,14 +587,280 @@ function createWriter(config, ledgerPath) {
   }
 }
 
+/** Read and parse the append-only ledger; a missing file is an empty ledger. */
+function readLedgerFile(ledgerPath) {
+  let text
+  try {
+    text = readFileSync(ledgerPath, 'utf8')
+  } catch (error) {
+    if (error instanceof Error && error.code === 'ENOENT') return { rows: [], skippedRows: 0 }
+    throw error
+  }
+  return parseLedgerText(text)
+}
+
+/** Directory scan fallback when sessionQuery is unavailable on this Host. */
+function scanPersistedSessionIds() {
+  const ids = new Set()
+  const root = join(homedir(), '.dsh', 'sessions')
+  let workspaces
+  try {
+    workspaces = readdirSync(root, { withFileTypes: true })
+  } catch {
+    return ids
+  }
+  for (const workspace of workspaces) {
+    if (!workspace.isDirectory()) continue
+    let entries
+    try {
+      entries = readdirSync(join(root, workspace.name), { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      if (existsSync(join(root, workspace.name, entry.name, 'session.v4.jsonl.zstd'))) ids.add(entry.name)
+    }
+  }
+  return ids
+}
+
+/** The stored header fields that are safe and useful in the general ledger. */
+function sessionInfoOf(header) {
+  const info = { title: null }
+  if (typeof header?.cwd === 'string') info.cwd = header.cwd
+  if (typeof header?.origin === 'string') info.origin = header.origin
+  if (typeof header?.parentSession === 'string') info.parentSession = header.parentSession
+  if (typeof header?.createdAt === 'number' && Number.isFinite(header.createdAt)) info.createdAt = header.createdAt
+  return info
+}
+
 /**
- * Function plugin: register the client-visible projection and the JSONL writer.
+ * Ask the Host for the Sessions that still exist and for their titles. Absence
+ * from this set is what moves a Session's consumed tokens into the deleted bin.
+ */
+async function readSessionContext(ctx) {
+  const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : ctx.sessionQuery
+  if (query !== undefined && query !== null && typeof query.listSessions === 'function') {
+    try {
+      const records = await query.listSessions()
+      const activeSessionIds = new Set()
+      const sessionInfo = new Map()
+      for (const record of records) {
+        const header = record?.header
+        const id = header?.id
+        if (typeof id !== 'string' || id.length === 0) continue
+        activeSessionIds.add(id)
+        sessionInfo.set(id, sessionInfoOf(header))
+      }
+      if (typeof query.readTitleSnapshots === 'function' && activeSessionIds.size > 0) {
+        try {
+          const results = await query.readTitleSnapshots([...activeSessionIds])
+          for (const result of results) {
+            if (result?.status !== 'fulfilled') continue
+            const title = result.value?.title?.title
+            if (typeof title !== 'string' || title.trim().length === 0) continue
+            const id = result.sessionId ?? result.value?.session?.id
+            const info = sessionInfo.get(id)
+            if (info !== undefined) info.title = title
+          }
+        } catch {
+          // Titles are optional polish; activity totals remain available.
+        }
+      }
+      return { activeSessionIds, sessionInfo }
+    } catch {
+      // Fall through to the lightweight directory scan below.
+    }
+  }
+  return { activeSessionIds: scanPersistedSessionIds(), sessionInfo: new Map() }
+}
+
+function sendJson(response, status, payload) {
+  const body = JSON.stringify(payload)
+  response.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  })
+  response.end(body)
+}
+
+/** Fan out read-only invalidation notices to open settings pages (SSE). */
+function createLedgerChangeHub() {
+  const subscribers = new Set()
+  return {
+    get subscriberCount() { return subscribers.size },
+    subscribe(response) {
+      subscribers.add(response)
+      return () => subscribers.delete(response)
+    },
+    publish(reason) {
+      if (subscribers.size === 0) return
+      const frame = 'event: change\ndata: ' + JSON.stringify({ reason, at: new Date().toISOString() }) + '\n\n'
+      for (const subscriber of [...subscribers]) {
+        try {
+          subscriber.write(frame)
+        } catch {
+          subscribers.delete(subscriber)
+        }
+      }
+    },
+    close() {
+      for (const subscriber of [...subscribers]) {
+        try { subscriber.end() } catch {}
+      }
+      subscribers.clear()
+    },
+  }
+}
+
+/** A lightweight identity snapshot for detecting deleted Sessions while a page listens. */
+async function activeSessionSignature(ctx) {
+  const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : ctx.sessionQuery
+  if (query !== undefined && query !== null && typeof query.listSessions === 'function') {
+    try {
+      const ids = (await query.listSessions()).map((record) => record?.header?.id).filter((id) => typeof id === 'string')
+      return ids.sort().join('\n')
+    } catch {
+      // Fall through to the same filesystem fallback the report endpoint uses.
+    }
+  }
+  return [...scanPersistedSessionIds()].sort().join('\n')
+}
+
+/**
+ * Authenticated Server-Sent Events stream. The browser subscribes only while the
+ * settings page is mounted; the event is an invalidation, so the page refetches
+ * the full report and keeps one aggregation path.
+ */
+function createLedgerEventsRoute(hub) {
+  return {
+    kind: 'exact',
+    path: '/api/usage-ledger/events',
+    auth: 'required',
+    handler: (request, response) => {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET' })
+        response.end()
+        return
+      }
+      response.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      })
+      if (typeof response.flushHeaders === 'function') response.flushHeaders()
+      response.write('retry: 2000\n\n')
+      response.write('event: ready\ndata: ' + JSON.stringify({ at: new Date().toISOString() }) + '\n\n')
+      const unsubscribe = hub.subscribe(response)
+      const ping = setInterval(() => {
+        try { response.write(': ping\n\n') } catch {}
+      }, 15000)
+      ping.unref?.()
+      let cleaned = false
+      const cleanup = () => {
+        if (cleaned) return
+        cleaned = true
+        clearInterval(ping)
+        unsubscribe()
+      }
+      response.on?.('close', cleanup)
+      response.on?.('error', cleanup)
+    },
+  }
+}
+
+/**
+ * One authenticated, read-only exact route for the settings ledger.
+ * Every answer is recomputed from the durable JSONL and the active Session
+ * corpus, so a deletion is visible on the next refresh without rewriting rows.
+ */
+function createLedgerRoute(ctx, config, ledgerPath) {
+  return {
+    kind: 'exact',
+    path: '/api/usage-ledger/ledger',
+    auth: 'required',
+    handler: async (request, response) => {
+      if (request.method !== 'GET') {
+        response.writeHead(405, { Allow: 'GET' })
+        response.end()
+        return
+      }
+      try {
+        const ledger = readLedgerFile(ledgerPath)
+        const { activeSessionIds, sessionInfo } = await readSessionContext(ctx)
+        const report = buildLedgerReport(ledger.rows, {
+          activeSessionIds,
+          sessionInfo,
+          skippedRows: ledger.skippedRows,
+          priceRow: (row) => costOf(row.routes, row.tokens, row.endedAt, config.prices),
+          now: Date.now(),
+        })
+        sendJson(response, 200, report)
+      } catch (error) {
+        console.log(`[usage-ledger] cannot build general ledger: ${error instanceof Error ? error.message : String(error)}`)
+        sendJson(response, 500, { error: '读取总账本失败，请稍后重试。' })
+      }
+    },
+  }
+}
+
+/**
+ * Function plugin: register the per-Session projection, JSONL writer, and the
+ * optional Web settings ledger route.
  * @param ctx - cordis context of the plugin fiber.
  * @param rawConfig - the row's `config` from the composed profile.
  */
 export function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig)
   ctx.sessionProjections.register(ledgerProjection(config))
-  const write = createWriter(config, resolveLedgerPath(config.path))
+  const ledgerPath = resolveLedgerPath(config.path)
+  const changes = createLedgerChangeHub()
+  const write = createWriter(config, ledgerPath, () => changes.publish('turn'))
   ctx.on('session/event', write)
+  ctx.on('session/event', (_session, event) => {
+    if (event?.type === 'session/title') changes.publish('title')
+  })
+  ctx.inject?.(['webServer'], (webCtx) => {
+    const webServer = webCtx.webServer
+    if (webServer === undefined || typeof webServer.register !== 'function') return
+    webCtx.effect(() => {
+      const disposeLedger = webServer.register(createLedgerRoute(ctx, config, ledgerPath))
+      const disposeEvents = webServer.register(createLedgerEventsRoute(changes))
+      let disposed = false
+      let lastSignature = null
+      let checking = false
+      const watcher = setInterval(async () => {
+        if (disposed || checking) return
+        if (changes.subscriberCount === 0) {
+          lastSignature = null
+          return
+        }
+        checking = true
+        try {
+          const signature = await activeSessionSignature(ctx)
+          if (disposed) return
+          if (lastSignature === null) lastSignature = signature
+          else if (signature !== lastSignature) {
+            lastSignature = signature
+            changes.publish('sessions')
+          }
+        } catch {
+          // The next tick retries; connected pages keep their last good report.
+        } finally {
+          checking = false
+        }
+      }, 1500)
+      watcher.unref?.()
+      return () => {
+        disposed = true
+        clearInterval(watcher)
+        disposeEvents()
+        disposeLedger()
+        changes.close()
+      }
+    }, 'usage-ledger: general ledger routes')
+  })
 }

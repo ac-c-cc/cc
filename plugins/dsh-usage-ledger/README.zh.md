@@ -1,26 +1,27 @@
 # dsh-usage-ledger
 
-给 DeepSeek Harness 装一本 **token 费用账本**，两个面：
+给 DeepSeek Harness 装一本 **token 费用账本**，三个面：
 
-- **界面**：输入框下方那排统计控件里多一枚「费用 ¥0.0035」，点开就是本会话**费用累计**与**逐轮明细**（每轮费用、token 四桶、缓存命中率、结算价目日期、结束原因）。
+- **底边栏**：输入框下方那排统计控件里多一枚「费用 ¥0.0035」，点开就是本会话**费用累计**与**逐轮明细**（每轮费用、token 四桶、缓存命中率、结算价目日期、结束原因）。
+- **设置 → 总账本**：带账本页图标，按会话汇总全部历史消耗，可逐会话展开到每一轮；变更通过 SSE 实时推送并自动刷新；已经不存在的会话统一归入「已删除」栏，仍可展开查看逐轮明细。
 - **文件**：每轮（Turn）结束追加一行 JSONL，记录这一轮实际用了哪个模型、四类 token 桶、按当期价目算出的费用、耗时，方便 `jq`／报表／对账。
 
 费用按**价目生效时间**计：每一轮都用「该轮结束那一刻生效的价格」算，调价以后历史轮次会各自按自己的时段重算，不会一辈子锁死一个单价。它不写 Session 日志、不改任何会话状态，卸载后只是不再追加与不再显示。
 
 ## 安装
 
-本机 `desktop` profile 已经装好并启用（依赖为 `link:E:/cc/workspace-scripts/dsh-usage-ledger`）。**客户端半边随应用启动装载，装好或改完要重启应用才看得到**（只有 `pnpm run dev:web` 起着的开发环境才能热换）。
+本机 `desktop` profile 已经装好并启用（依赖为 `link:E:/cc/plugins/dsh-usage-ledger`）。改动 `client.js` 或宿主代码后，可以在插件页重新启用一次让它重组；未生效时重启应用。
 
 其他 profile，或需要重装时，用 CLI：
 
 ```powershell
-& 'E:\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd' plugin --profile <name> add 'E:\cc\workspace-scripts\dsh-usage-ledger'
+& 'E:\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd' plugin --profile <name> add 'E:\cc\plugins\dsh-usage-ledger'
 ```
 
-也可以用界面：侧栏 **插件** → **安装** → 粘贴上面的绝对路径。
+也可以用界面：侧栏 **插件** → **添加插件** → 粘贴上面的绝对路径。
 
 > `dsh --profile desktop --dump-config` 会被应用拒绝（profile 由 Electron 独占管理），但 `dsh plugin --profile desktop add/remove` 是可用的。
-> 安装用的是 `link:` 依赖，**不要删除或移动** `E:\cc\workspace-scripts\dsh-usage-ledger`，否则应用启动时解析不到这个组合包。要换位置就先 `remove` 再在新位置 `add`。
+> 安装用的是 `link:` 依赖，**不要删除或移动** `E:\cc\plugins\dsh-usage-ledger`，否则应用启动时解析不到这个组合包。要换位置就先 `remove` 再在新位置 `add`。
 
 ## 底边栏 UI
 
@@ -38,6 +39,18 @@
 - Escape 或点面板外关闭；`aria-haspopup="dialog"` / `aria-expanded` / `role="dialog"` 都在。
 
 数据不走客户端折算：Host 侧注册一个客户端可见的会话投影 `usageLedger`（`stateVersion: 2`），投影状态里只有 token，**费用在 `wire.view` 里按当前价目表实时算**。所以改价目只影响显示、不改历史日志；重启后所有保留的轮次都按新表重算。
+
+## 设置 → 总账本
+
+设置里新增了「总账本」页（`settings.section`），读取的是整份 JSONL，不再只限当前会话的最近 20 轮：
+
+- 顶部显示全部费用、总 token 四桶、总轮次、现存/已删除会话数、整体缓存命中率。顶部「总 token」的大号数值把「亿/万」单位单独用 13px 小字显示；界面其余 token 计数也统一写作 `token`。费用按当前 `config.prices` 和每轮自己的结束时间重算，和底边栏口径一致。
+- **现存会话**按最近记账时间排序：每行显示标题（没有标题时退回短会话 id）、轮次、工作目录、最近时间、费用和 token 数；左侧展开箭头是 18px 描边 SVG（原来的文字小三角改为同尺寸容器），点开后可看该会话的 token 四桶与逐轮明细（每轮的时间、费用、路由、结束原因、耗时、缓存命中率、四桶）。
+- **已删除**栏汇总所有当前会话库中已不存在的会话消耗。整栏合计 token/费用，展开后按已删除会话分组，每个会话仍可继续展开到逐轮。判断标准是 `sessionQuery.listSessions()` 里是否还存在这个 id；会话删除后账本行不删除，所以变更推到页面后消耗自动归入这里。
+- 设置导航为「总账本」注册了单独的 `settings.section.icon`：一张带横线和两行金额的账本页，描边用 `currentColor`，跟随宿主亮/暗主题，不再回退成默认齿轮。
+- 数据由 Host 的只读已认证路由 `GET /api/usage-ledger/ledger` 提供；它从 JSONL 重算，不写回日志，也不改会话。页面还在挂载期间订阅 `GET /api/usage-ledger/events`（SSE）：一轮成功写入 JSONL 后立即发送 `change` 失效通知，标题更新同样会通知；SSE 存续期间 Host 每 1.5 秒轻量比对一次现存会话 id，删除会话后发出通知，页面自动重读 `/ledger`。页面卸载即关闭 EventSource，不轮询；「刷新」按钮和窗口重新获得焦点仍作为手动兜底。
+
+> 已删除会话的标题无法从被删除的会话日志里恢复，所以已删除列表用短会话 id + 原记账时间/目录/轮次标识；现存会话会用 `readTitleSnapshots()` 取当前标题。
 
 ## 价目与费用（价格波动）
 
@@ -127,7 +140,8 @@ Get-Content "$env:USERPROFILE\.dsh\usage\token-ledger.jsonl" |
 
 - 只统计 provider 真的上报了 usage 的结算；provider 不报 usage 的轮次不记账（不估）。
 - 一轮里被重试的尝试按“后者取代前者”计一次，不会重复累加。
-- 界面只保留最近 20 轮（文件里有全部）；投影状态是可 JSON 序列化的，宿主缓存会 checkpoint 它。
+- 写入器只从完整的 `turn/start` 开始记账：若插件在某轮进行到一半时才被热重载，会等下一轮开始，避免把不全的用量写成一条看似完整的账本行。
+- 底边栏的本会话面板只保留最近 20 轮（文件里有全部）；「设置 → 总账本」读整份文件，所以不受这个限制。投影状态是可 JSON 序列化的，宿主缓存会 checkpoint 它。
 - 改投影字段或折算语义时要同步 bump `stateVersion`（现在是 2），否则旧 checkpoint 会被当成新语义。
 - 不是 Session 日志的一部分：删掉文件不影响会话；删掉插件只停记账与显示。
 - Node 运行时由宿主提供，本包运行时零依赖；客户端半边只 `require('react')`，不 import 任何 Harness Client 包。
@@ -135,7 +149,7 @@ Get-Content "$env:USERPROFILE\.dsh\usage\token-ledger.jsonl" |
 ## 开发
 
 ```powershell
-node --test test/usage-ledger.test.mjs test/client.test.mjs
+node --test test/usage-ledger.test.mjs test/client.test.mjs test/report.test.mjs
 ```
 
-30 项：宿主半边用假的 cordis context 喂合成 `session/event`（多步求和、重试替换、流式 usage 回退、坏数据拒绝、子代理过滤、单档/多档价目、跨档重算、`until` 边界、早于首档不计价、坏价目拒绝、路径不可写不炸、投影逐轮行/JSON 往返/忽略事件不重发/坏 checkpoint 拒绝/20 行上限）；客户端半边用假的 `window.__ModuleLoader__` + 假 `react` 装载 `client.js`，验清单字段、slot 注册、渲染树里的金额与 token 细节、未计价轮显示 `—`、以及空会话兜底。
+45 项：宿主半边用假的 cordis context 喂合成 `session/event`（多步求和、重试替换、流式 usage 回退、坏数据拒绝、子代理过滤、单档/多档价目、跨档重算、`until` 边界、早于首档不计价、坏价目拒绝、路径不可写不炸、投影逐轮行/JSON 往返/忽略事件不重发/坏 checkpoint 拒绝/20 行上限、半途重载不写部分轮次）；客户端半边用假的 `window.__ModuleLoader__` + 假 `react` 装载 `client.js`，验清单字段、槽位注册、底边栏金额与逐轮细节、未计价显示 `—`、空会话兜底，总账本的会话汇总、已删除归档、展开明细和格式、`token` 文案与小号亿/万单位、18px SVG 展开箭头、导航图标 SVG、推送连接/重连状态；`report.test.mjs` 还覆盖 JSONL 坏行容错、按会话聚合、多币种合计、已删除判定、Host 已认证接口，以及 SSE 首帧、写入后推送 `turn`、标题推送和断开退订。
