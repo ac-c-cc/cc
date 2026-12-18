@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict'
+import {
+  TOOL_NAME,
+  apply,
+  createToolDefinition,
+  formatCandidates,
+  formatToolResult,
+  normalizeConfig,
+  requestRecall,
+  resolveToken,
+} from './index.js'
+
+const cfg = normalizeConfig({
+  token: 'test-token',
+  agents: ['workbuddy', 'trae'],
+  limit: 2,
+  timeoutMs: 200,
+})
+
+// Token resolution order: explicit token > env > token file.
+assert.equal(resolveToken(cfg, {}), 'test-token')
+assert.equal(resolveToken(normalizeConfig({ token: '', tokenEnv: 'TEST_BRIDGE_TOKEN' }), { TEST_BRIDGE_TOKEN: 'env-token' }), 'env-token')
+assert.equal(resolveToken(normalizeConfig({ token: '', tokenEnv: '', tokenFile: 'Z:/does/not/exist' }), {}), '')
+
+// requestRecall: request shape, success, HTTP failure, network failure, missing token.
+let lastRequest
+const okFetch = async (url, init) => {
+  lastRequest = { url, init, body: JSON.parse(init.body) }
+  return {
+    ok: true,
+    async json() {
+      return {
+        candidates: [{
+          agent: 'trae', sessionId: 's1', title: '查询进程退出相关说明',
+          snippets: [{ text: '有界退出：停止 watcher 后做有界收尾入库' }],
+        }],
+      }
+    },
+  }
+}
+const ok = await requestRecall(cfg, '跨 agent 自动召回退出收尾方案', { fetchImpl: okFetch })
+assert.equal(ok.ok, true)
+assert.equal(ok.candidates.length, 1)
+assert.equal(lastRequest.url, cfg.url)
+assert.equal(lastRequest.init.headers.Authorization, 'Bearer test-token')
+assert.equal(lastRequest.body.text, '跨 agent 自动召回退出收尾方案')
+assert.deepEqual(lastRequest.body.agents, ['workbuddy', 'trae'])
+
+const httpFail = await requestRecall(cfg, 'q', { fetchImpl: async () => ({ ok: false, status: 503 }) })
+assert.deepEqual(httpFail, { ok: false, reason: 'http_503', candidates: [] })
+const netFail = await requestRecall(cfg, 'q', { fetchImpl: async () => { throw new Error('bridge down') } })
+assert.deepEqual(netFail, { ok: false, reason: 'network', candidates: [] })
+let called = false
+const noToken = normalizeConfig({ token: '', tokenEnv: 'MISSING_BRIDGE_TOKEN', tokenFile: '' })
+const missing = await requestRecall(noToken, 'q', { fetchImpl: async () => { called = true; return { ok: true, json: async () => ({ candidates: [] }) } } })
+assert.deepEqual(missing, { ok: false, reason: 'missing_token', candidates: [] })
+assert.equal(called, false)
+
+// Formatting and status messages.
+const formatted = formatCandidates(ok.candidates, cfg)
+assert.match(formatted, /^\- \[trae\] 查询进程退出相关说明 \(s1\): 有界退出/)
+assert.equal(formatCandidates([{ agent: 'dsh', sessionId: 's2', title: 'empty', snippets: [] }], cfg), '')
+const capped = formatCandidates([{ agent: 'trae', sessionId: 's1', title: 't', snippets: [{ text: 'x'.repeat(5000) }] }], normalizeConfig({ maxChars: 300, maxSnippetChars: 100 }))
+assert.ok(capped.length <= 300)
+assert.match(formatToolResult(ok, cfg), /仅供背景参考/)
+assert.equal(formatToolResult({ ok: true, candidates: [] }, cfg), '未找到相关的历史会话片段。')
+assert.match(formatToolResult(missing, cfg), /未配置 token/)
+assert.match(formatToolResult(netFail, cfg), /不可用或返回错误/)
+
+// apply(): registers the on-demand tool and does not install an automatic pre-step hook.
+let registered
+let hookCalled = false
+const ctx = {
+  tools: { register(def) { registered = def } },
+  on() { hookCalled = true },
+}
+apply(ctx, { token: 'test-token', agents: ['workbuddy', 'trae'], limit: 2, timeoutMs: 200 })
+assert.equal(hookCalled, false)
+assert.equal(registered.name, TOOL_NAME)
+assert.equal(registered.parameters.required[0], 'query')
+assert.equal(typeof registered.execute, 'function')
+assert.equal(typeof registered.output.render, 'function')
+assert.deepEqual(registered.output.render({}, 'text'), [{ type: 'text', text: 'text' }])
+
+const originalFetch = globalThis.fetch
+globalThis.fetch = okFetch
+try {
+  const text = await registered.execute({ query: '跨 agent 自动召回退出收尾方案' }, { signal: new AbortController().signal })
+  assert.match(text, /查询进程退出相关说明/)
+  assert.match(text, /仅供背景参考/)
+  assert.equal(lastRequest.body.text, '跨 agent 自动召回退出收尾方案')
+
+  const override = await registered.execute({ query: '另一个问题', agents: ['dsh'], limit: 5, maxSnippetChars: 120, redact: true }, { signal: new AbortController().signal })
+  assert.match(override, /仅供背景参考/)
+  assert.deepEqual(lastRequest.body.agents, ['dsh'])
+  assert.equal(lastRequest.body.limit, 5)
+  assert.equal(lastRequest.body.maxSnippetChars, 120)
+  assert.equal(lastRequest.body.redact, true)
+
+  assert.equal(await registered.execute({ query: '   ' }, { signal: new AbortController().signal }), 'query 不能为空。')
+} finally {
+  globalThis.fetch = originalFetch
+}
+
+// Disabled config registers nothing; missing tools service is a no-op.
+let registeredDisabled = false
+apply({ tools: { register() { registeredDisabled = true } } }, { enabled: false })
+assert.equal(registeredDisabled, false)
+apply({}, { enabled: true })
+
+// createToolDefinition exposes a stable name.
+assert.equal(createToolDefinition(cfg).name, 'bridge_recall')
+
+console.log('dsh-bridge-recall tests passed')

@@ -1,0 +1,25 @@
+{
+  "name": "dsh-bridge-recall",
+  "version": "0.1.0",
+  "description": "将本机 Function bridge 的 POST /v2/recall 接口封装为按需工具 bridge_recall，让模型在需要时以只读方式检索其他智能体的历史会话片段。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "test.mjs",
+    "locale"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}

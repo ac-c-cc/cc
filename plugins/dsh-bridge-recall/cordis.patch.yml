@@ -1,0 +1,17 @@
+- insert:
+    - id: bridge-recall
+      name: dsh-bridge-recall
+      config:
+        enabled: true
+        url: http://127.0.0.1:8765/v2/recall
+        tokenEnv: FUNCTION_BRIDGE_TOKEN
+        tokenFile: ''
+        agents:
+          - workbuddy
+          - trae
+        limit: 3
+        maxSnippetChars: 240
+        maxQueryChars: 1200
+        maxChars: 1600
+        timeoutMs: 5000
+        redact: false
