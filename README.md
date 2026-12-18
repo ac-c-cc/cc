@@ -2,6 +2,25 @@
 
 本机（Windows）上与 DeepSeek Harness（DSH）相关的、可复用的脚本与自写插件。
 
+## 目录分区
+
+仓库根只保留 Git / 代理入口文件（`.gitignore`、`.agent-autopush.json`、`AGENTS.md`、`README.md`）和以下分类目录；原先散落在根目录的文档、脚本、日志与临时文件已按类别归位。
+
+| 目录 | 存放内容 | 版本库 |
+|---|---|---|
+| [`plugins/`](plugins/) | 自写 DSH 插件源码，内部每个插件一个独立目录 | 入库 |
+| [`docs/`](docs/) | 操作卡（`开始这里.md`）、后台优化报告、DSH Cookie 问题笔记等本机文档 | 本机忽略 |
+| [`scripts/`](scripts/) | 独立维护脚本（目前有 `fix-dsh-cookies.cmd`） | 本机忽略 |
+| [`logs/`](logs/) | 本机运行日志（如 `debug.log`） | 本机忽略 |
+| [`tmp/`](tmp/) | 临时分析脚本、asar 解包结果与一次性产物；可安全清理 | 本机忽略 |
+| [`tools/`](tools/) | 后台优化、游戏模式、视频摘要等本机工具集 | 本机忽略 |
+| [`reports/`](reports/) | 本机硬件/进程审计与复核输出 | 本机忽略 |
+| [`FA507UV-color-fix-20261017/`](FA507UV-color-fix-20261017/) | 2026-10-17 屏幕偏黄排查项目（自带 docs/logs/scripts 等子区） | 本机忽略 |
+| [`trae-credits/`](trae-credits/) | 独立 Git 仓库的本地克隆 | 本机忽略（有自己的 `.git`） |
+| [`workspace-scripts/`](workspace-scripts/) | 另一独立 Git 仓库（含它的脚本与 `dsh-shell-router` 开发副本） | 本机忽略（有自己的 `.git`） |
+
+根目录的 `.git/`、`.agents/` 是 Git 和代理工作树元数据；不要移动。新根目录约定是：不再往 `E:\cc\` 根直接放散落文件，先按上表选择目录。
+
 ## 插件区域
 
 每个本地插件在 `plugins/<插件名>/` 下独占一个目录；源码、测试和静态资源跟随插件，运行缓存与会话数据不放进仓库。
