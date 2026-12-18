@@ -1,0 +1,30 @@
+{
+  "name": "dsh-session-delete-local",
+  "version": "0.4.4-local.1",
+  "description": "会话删除（本地精简版）：在侧栏会话「…」菜单中提供「删除会话」，经确认弹窗后停止运行中的任务，并把该会话及其全部子代理会话移入回收站（日志、投影缓存与工作区记账）；可在「设置 → 回收站」中恢复或彻底删除。无 Agent 工具、无 DSH 版本限制、无第三方依赖。",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "session-management"
+  ],
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./src/client.js",
+    "./package.json": "./package.json",
+    "./locale/en.json": "./locale/en.json",
+    "./locale/zh.json": "./locale/zh.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [],
+      "platform": "web"
+    }
+  }
+}

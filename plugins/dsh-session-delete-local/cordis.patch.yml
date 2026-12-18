@@ -1,0 +1,4 @@
+# Local slim fork of dsh-session-delete: inserts the session-delete-local plugin row.
+- insert:
+    - id: session-delete-local
+      name: 'dsh-session-delete-local'
