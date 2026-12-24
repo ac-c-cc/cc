@@ -20,7 +20,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
-import { buildLedgerReport, parseLedgerText } from './report.js'
+import { buildLedgerReport, ledgerRowKey, parseLedgerText, reconcileVoidedRows } from './report.js'
 
 /** Cordis plugin name. */
 export const name = 'usage-ledger'
@@ -669,6 +669,181 @@ export function saveTitleCache(filePath, titles) {
   }
 }
 
+/** The persisted void-flag sidecar lives beside the JSONL ledger. */
+export function voidedStorePathOf(ledgerPath) {
+  return join(dirname(ledgerPath), 'token-ledger.voided.json')
+}
+
+/** Load previously reconciled void flags; a missing or malformed sidecar is empty. */
+export function loadVoidedStore(filePath) {
+  const voided = new Map()
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    if (parsed?.version === 1 && typeof parsed.voided === 'object' && parsed.voided !== null && !Array.isArray(parsed.voided)) {
+      for (const [key, meta] of Object.entries(parsed.voided)) {
+        if (typeof key === 'string' && key.length > 0 && typeof meta === 'object' && meta !== null) voided.set(key, meta)
+      }
+    }
+  } catch {
+    // Cold or malformed sidecar: rows start unvoided until reconciliation finds removals.
+  }
+  return voided
+}
+
+/** Atomically persist void flags; the original JSONL rows themselves are never rewritten. */
+export function saveVoidedStore(filePath, voided) {
+  try {
+    mkdirSync(dirname(filePath), { recursive: true })
+    const temp = filePath + '.tmp-' + String(process.pid) + '-' + String(Date.now())
+    const ordered = Object.fromEntries([...voided.entries()].sort((left, right) => left[0].localeCompare(right[0])))
+    writeFileSync(temp, JSON.stringify({ version: 1, voided: ordered }, null, 2) + '\n', 'utf8')
+    renameSync(temp, filePath)
+    return true
+  } catch (error) {
+    console.log('[usage-ledger] cannot persist voided sidecar: ' + (error instanceof Error ? error.message : String(error)))
+    return false
+  }
+}
+
+/** Session-tidy writes a backup beside the JSONL sessions root just before a turn rewrite. */
+function sessionTidyBackupDir(ctx) {
+  const persistence = typeof ctx.get === 'function' ? ctx.get('sessionPersistence') : ctx.sessionPersistence
+  const root = typeof persistence?.root === 'string'
+    ? persistence.root
+    : typeof persistence?.config?.root === 'string' ? persistence.config.root : undefined
+  if (typeof root === 'string' && root.length > 0) return join(dirname(root), 'session-tidy-backups')
+  const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.length > 0
+    ? process.env.DSH_HOME
+    : join(homedir(), '.dsh')
+  return join(home, 'session-tidy-backups')
+}
+
+function listSessionTidyBackupNames(ctx) {
+  try {
+    return readdirSync(sessionTidyBackupDir(ctx), { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.jsonl.zstd'))
+      .map((entry) => entry.name)
+  } catch {
+    return []
+  }
+}
+
+function sessionIdFromBackupName(name) {
+  const parsed = /^(.*)-turn-\d+-\d{4}-\d{2}-\d{2}T.*\.jsonl\.zstd$/u.exec(name)
+  return parsed === null ? null : parsed[1]
+}
+
+function snapshotShrank(previous, next) {
+  if (typeof previous.eventCount === 'number' && typeof next.eventCount === 'number' && next.eventCount < previous.eventCount) return true
+  if (typeof previous.sizeBytes === 'number' && typeof next.sizeBytes === 'number' && next.sizeBytes < previous.sizeBytes) return true
+  return false
+}
+
+/**
+ * Reconcile the append-only ledger with rewritten Session logs.
+ *
+ * Detection is incremental:
+ *  - sessionPersistence.list() supplies lightweight revision/eventCount/size;
+ *  - a new dsh-session-tidy backup name marks the affected Session for a recheck;
+ *  - startup checks every active ledger Session once (also catches deletions made
+ *    while the plugin was not mounted).
+ * Only changed/flagged Sessions are read, so ordinary appends keep the fast path.
+ * A missing timestamp marks the matching ledger row voided; restoring the log
+ * removes that flag again.
+ */
+export function createTurnReconciler(ctx, ledgerPath, voided, voidedPath, onVoided) {
+  const known = new Map()
+  let seenBackups = new Set(listSessionTidyBackupNames(ctx))
+  let running = null
+  let rerun = false
+
+  async function run() {
+    const persistence = typeof ctx.get === 'function' ? ctx.get('sessionPersistence') : ctx.sessionPersistence
+    if (persistence === undefined || persistence === null || typeof persistence.list !== 'function') return
+    let snapshots
+    try {
+      snapshots = await persistence.list()
+    } catch {
+      return
+    }
+    if (!Array.isArray(snapshots)) return
+
+    const ledger = readLedgerFile(ledgerPath)
+    const rowsBySession = new Map()
+    for (const row of ledger.rows) {
+      const bucket = rowsBySession.get(row.session)
+      if (bucket === undefined) rowsBySession.set(row.session, [row])
+      else bucket.push(row)
+    }
+
+    const backups = new Set(listSessionTidyBackupNames(ctx))
+    const freshBackups = [...backups].filter((name) => !seenBackups.has(name))
+    seenBackups = backups
+    const freshIds = new Set()
+    for (const name of freshBackups) {
+      const parsed = sessionIdFromBackupName(name)
+      if (parsed !== null && rowsBySession.has(parsed)) freshIds.add(parsed)
+      else for (const sessionId of rowsBySession.keys()) if (name.startsWith(sessionId + '-turn-')) freshIds.add(sessionId)
+    }
+
+    const targets = []
+    for (const snapshot of snapshots) {
+      const id = snapshot?.header?.id
+      if (typeof id !== 'string' || !rowsBySession.has(id)) continue
+      const previous = known.get(id)
+      const next = { revision: snapshot.revision, eventCount: snapshot.eventCount, sizeBytes: snapshot.sizeBytes }
+      if (previous === undefined || freshIds.has(id) || snapshotShrank(previous, next)) {
+        targets.push({ id, next })
+      } else {
+        known.set(id, next)
+      }
+    }
+    if (targets.length === 0) return
+
+    const query = typeof ctx.get === 'function' ? ctx.get('sessionQuery') : ctx.sessionQuery
+    if (query === undefined || query === null || typeof query.readSession !== 'function') return
+    // dsh-session-tidy writes its backup just before the atomic rewrite; give the
+    // writer a short beat when a brand-new backup is what woke us.
+    if (freshIds.size > 0) await new Promise((resolve) => setTimeout(resolve, 180))
+
+    let changed = 0
+    for (const target of targets) {
+      try {
+        const observation = await query.readSession(target.id)
+        const events = Array.isArray(observation?.events) ? observation.events : []
+        changed += reconcileVoidedRows(rowsBySession.get(target.id) ?? [], events, voided)
+        known.set(target.id, target.next)
+      } catch {
+        // Keep the previous observation so the next persistence check retries.
+      }
+    }
+    if (changed > 0 && saveVoidedStore(voidedPath, voided)) {
+      try { onVoided?.() } catch {}
+    }
+  }
+
+  return {
+    refresh() {
+      if (running !== null) {
+        rerun = true
+        return running
+      }
+      running = (async () => {
+        try {
+          do {
+            rerun = false
+            await run()
+          } while (rerun)
+        } finally {
+          running = null
+        }
+      })()
+      return running
+    },
+    _knownCount() { return known.size },
+  }
+}
+
 /**
  * Fill title gaps off the request path. The settings report never waits for
  * full session-log replay just to obtain a heading; when titles arrive, the
@@ -884,7 +1059,7 @@ function createLedgerEventsRoute(hub) {
  * Every answer is recomputed from the durable JSONL and the active Session
  * corpus, so a deletion is visible on the next refresh without rewriting rows.
  */
-function createLedgerRoute(ctx, config, ledgerPath, titles, titleWarmer) {
+function createLedgerRoute(ctx, config, ledgerPath, titles, titleWarmer, voided, turnReconciler) {
   return {
     kind: 'exact',
     path: '/api/usage-ledger/ledger',
@@ -896,6 +1071,7 @@ function createLedgerRoute(ctx, config, ledgerPath, titles, titleWarmer) {
         return
       }
       try {
+        await turnReconciler.refresh()
         const ledger = readLedgerFile(ledgerPath)
         const { activeSessionIds, sessionInfo } = await readSessionContext(ctx, titles, titleWarmer)
         const report = buildLedgerReport(ledger.rows, {
@@ -903,6 +1079,7 @@ function createLedgerRoute(ctx, config, ledgerPath, titles, titleWarmer) {
           sessionInfo,
           skippedRows: ledger.skippedRows,
           priceRow: (row) => costOf(row.routes, row.tokens, row.endedAt, config.prices),
+          voidedKeys: new Set(voided.keys()),
           now: Date.now(),
         })
         sendJson(response, 200, report)
@@ -933,6 +1110,9 @@ export function apply(ctx, rawConfig) {
     titleCachePath,
     () => changes.publish('title'),
   )
+  const voidedPath = voidedStorePathOf(ledgerPath)
+  const voided = loadVoidedStore(voidedPath)
+  const turnReconciler = createTurnReconciler(ctx, ledgerPath, voided, voidedPath, () => changes.publish('voided'))
   const write = createWriter(config, ledgerPath, () => changes.publish('turn'))
   ctx.on('session/event', write)
   ctx.on('session/event', (session, event) => {
@@ -950,11 +1130,14 @@ export function apply(ctx, rawConfig) {
     titles,
     titleWarmer,
   )
+  void turnReconciler.refresh().catch((error) => {
+    console.log('[usage-ledger] turn reconciliation failed: ' + (error instanceof Error ? error.message : String(error)))
+  })
   ctx.inject?.(['webServer'], (webCtx) => {
     const webServer = webCtx.webServer
     if (webServer === undefined || typeof webServer.register !== 'function') return
     webCtx.effect(() => {
-      const disposeLedger = webServer.register(createLedgerRoute(ctx, config, ledgerPath, titles, titleWarmer))
+      const disposeLedger = webServer.register(createLedgerRoute(ctx, config, ledgerPath, titles, titleWarmer, voided, turnReconciler))
       const disposeEvents = webServer.register(createLedgerEventsRoute(changes))
       let disposed = false
       let lastSignature = null
@@ -974,6 +1157,7 @@ export function apply(ctx, rawConfig) {
             lastSignature = signature
             changes.publish('sessions')
           }
+          if (!disposed) await turnReconciler.refresh()
         } catch {
           // The next tick retries; connected pages keep their last good report.
         } finally {

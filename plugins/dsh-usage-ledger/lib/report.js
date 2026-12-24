@@ -103,6 +103,44 @@ export function parseLedgerText(text) {
   return { rows, skippedRows }
 }
 
+/** Stable identity of one appended ledger row, independent of turn renumbering. */
+export function ledgerRowKey(row) {
+  return JSON.stringify([row?.session ?? null, row?.at ?? null, row?.turn ?? null, row?.tokens?.total ?? null])
+}
+
+/**
+ * Reconcile one Session's ledger rows with the `turn/end` events still in its
+ * log. A row whose end timestamp no longer exists is marked voided; a row that
+ * reappears (e.g. a restored log) is un-voided. Timestamps are matched as a
+ * multiset so two turns ending in the same millisecond cannot hide each other.
+ * @param {object[]} rows - normalized ledger rows for one Session.
+ * @param {object[]} events - raw Session events from a consistent observation.
+ * @param {Map<string, object>} voided - key → audit metadata, mutated in place.
+ * @param {string} [now] - ISO time written on newly voided rows.
+ * @returns {number} number of void flags added or removed.
+ */
+export function reconcileVoidedRows(rows, events, voided, now = new Date().toISOString()) {
+  const available = new Map()
+  for (const event of events) {
+    if (event?.type !== 'turn/end' || typeof event.time !== 'number' || !Number.isFinite(event.time)) continue
+    available.set(event.time, (available.get(event.time) ?? 0) + 1)
+  }
+  let changed = 0
+  for (const row of rows) {
+    const stamp = Date.parse(row.at)
+    const left = available.get(stamp) ?? 0
+    const key = ledgerRowKey(row)
+    if (left > 0) {
+      available.set(stamp, left - 1)
+      if (voided.delete(key)) changed += 1
+    } else if (!voided.has(key)) {
+      voided.set(key, { session: row.session, turn: row.turn, at: row.at, voidedAt: now, reason: 'turn-deleted' })
+      changed += 1
+    }
+  }
+  return changed
+}
+
 /** A valid price result, or null so the Turn stays explicitly unpriced. */
 function normalizeCost(value) {
   if (typeof value !== 'object' || value === null) return null
@@ -117,7 +155,7 @@ function normalizeCost(value) {
 
 /** Accumulate token buckets, per-currency cost, and unpriced turns for one group. */
 function newAccumulator() {
-  return { tokens: emptyTokens(), costs: new Map(), unpriced: 0, turnCount: 0 }
+  return { tokens: emptyTokens(), costs: new Map(), unpriced: 0, turnCount: 0, voidedCount: 0 }
 }
 
 function addToAccumulator(accumulator, tokens, cost) {
@@ -161,7 +199,7 @@ function newGroup(id) {
   }
 }
 
-function addGroupTurn(group, row, cost) {
+function addGroupTurn(group, row, cost, voided = false) {
   const detail = {
     turn: row.turn,
     at: row.at,
@@ -171,8 +209,15 @@ function addGroupTurn(group, row, cost) {
     tokens: row.tokens,
     durationMs: row.durationMs,
     cost,
+    voided,
   }
   group.details.push(detail)
+  if (voided) {
+    group.accumulator.voidedCount += 1
+    if (group.cwd === null && row.cwd !== null) group.cwd = row.cwd
+    if (group.origin === null && row.origin !== null) group.origin = row.origin
+    return
+  }
   addToAccumulator(group.accumulator, row.tokens, cost)
   if (row.endedAt < group.firstMs) {
     group.firstMs = row.endedAt
@@ -201,6 +246,7 @@ function finishGroup(group) {
     tokens: accumulator.tokens,
     costs: costArray(accumulator.costs),
     unpriced: accumulator.unpriced,
+    voidedTurnCount: accumulator.voidedCount,
     turns: group.details.sort(
       (left, right) => right.endedAt - left.endedAt || (right.turn ?? -1) - (left.turn ?? -1),
     ),
@@ -226,12 +272,14 @@ function applySessionInfo(group, info) {
  * @param {(row: object) => ({amount:number,currency:string,priceFrom?:string}|null)} options.priceRow
  * @param {number} [options.skippedRows] - malformed lines ignored while parsing.
  * @param {number} [options.now] - epoch ms for generatedAt.
+ * @param {Set<string>} [options.voidedKeys] - ledgerRowKey() values reconciled away as deleted turns.
  * @returns the report consumed by the settings section; contains no Session message text.
  */
 export function buildLedgerReport(rows, options) {
   const activeSessionIds = options.activeSessionIds instanceof Set ? options.activeSessionIds : new Set()
   const sessionInfo = options.sessionInfo instanceof Map ? options.sessionInfo : new Map()
   const priceRow = options.priceRow
+  const voidedKeys = options.voidedKeys instanceof Set ? options.voidedKeys : new Set()
   if (typeof priceRow !== 'function') throw new TypeError('usage-ledger: priceRow is required')
 
   const groups = new Map()
@@ -242,7 +290,7 @@ export function buildLedgerReport(rows, options) {
       groups.set(row.session, group)
     }
     const cost = normalizeCost(priceRow(row))
-    addGroupTurn(group, row, cost)
+    addGroupTurn(group, row, cost, voidedKeys.has(ledgerRowKey(row)))
   }
 
   const sessions = []
@@ -251,6 +299,7 @@ export function buildLedgerReport(rows, options) {
   const allTokens = emptyTokens()
   let allTurns = 0
   let allUnpriced = 0
+  let allVoided = 0
 
   for (const group of groups.values()) {
     const info = sessionInfo.get(group.id)
@@ -264,6 +313,7 @@ export function buildLedgerReport(rows, options) {
     allTokens.total += summary.tokens.total
     allTurns += summary.turnCount
     allUnpriced += summary.unpriced
+    allVoided += summary.voidedTurnCount
     for (const cost of summary.costs) allCosts.set(cost.currency, (allCosts.get(cost.currency) ?? 0) + cost.amount)
   }
 
@@ -274,11 +324,13 @@ export function buildLedgerReport(rows, options) {
   const deletedCosts = new Map()
   let deletedTurns = 0
   let deletedUnpriced = 0
+  let deletedVoided = 0
   for (const session of deletedSessions) {
     for (const key of TOKEN_KEYS) deletedTokens[key] += session.tokens[key]
     deletedTokens.total += session.tokens.total
     deletedTurns += session.turnCount
     deletedUnpriced += session.unpriced
+    deletedVoided += session.voidedTurnCount
     for (const cost of session.costs) {
       deletedCosts.set(cost.currency, (deletedCosts.get(cost.currency) ?? 0) + cost.amount)
     }
@@ -294,6 +346,7 @@ export function buildLedgerReport(rows, options) {
       tokens: allTokens,
       costs: costArray(allCosts),
       unpriced: allUnpriced,
+      voidedTurnCount: allVoided,
     },
     sessions,
     deleted: {
@@ -302,6 +355,7 @@ export function buildLedgerReport(rows, options) {
       tokens: deletedTokens,
       costs: costArray(deletedCosts),
       unpriced: deletedUnpriced,
+      voidedTurnCount: deletedVoided,
       sessions: deletedSessions,
     },
   }

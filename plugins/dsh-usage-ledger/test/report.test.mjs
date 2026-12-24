@@ -5,12 +5,12 @@
  * Run with: node --test test/
  */
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { apply, loadTitleCache, saveTitleCache, titleCachePathOf } from '../lib/index.js'
-import { buildLedgerReport, parseLedgerText } from '../lib/report.js'
+import { apply, loadTitleCache, loadVoidedStore, saveTitleCache, saveVoidedStore, titleCachePathOf, voidedStorePathOf } from '../lib/index.js'
+import { buildLedgerReport, ledgerRowKey, parseLedgerText, reconcileVoidedRows } from '../lib/report.js'
 
 /** One raw JSONL ledger record. */
 function record(session, turn, at, tokens, overrides = {}) {
@@ -132,14 +132,18 @@ test('the general ledger keeps multiple currencies separate and rounds once at t
 })
 
 /** Capture the exact route the plugin registers through the optional webServer injection. */
-function routeContext(sessionQuery) {
+function routeContext(sessionQuery, sessionPersistence) {
   const routes = []
   const cleanups = []
   const ctx = {
     handlers: [],
     on(type, handler) { this.handlers.push({ type, handler }) },
     sessionProjections: { register() { return () => {} } },
-    get(name) { return name === 'sessionQuery' ? sessionQuery : undefined },
+    get(name) {
+      if (name === 'sessionQuery') return sessionQuery
+      if (name === 'sessionPersistence') return sessionPersistence
+      return undefined
+    },
     inject(names, callback) {
       assert.deepEqual(names, ['webServer'])
       const webCtx = {
@@ -369,6 +373,162 @@ test('the change stream is authenticated SSE and pushes an invalidation after a 
     assert.equal(response.chunks.length, chunksBeforeClose)
     ctx.cleanup()
     assert.equal(ctx.routes.length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a missing turn/end timestamp voids its ledger row and restoring the timestamp unvoids it', () => {
+  const t1 = '2026-12-18T01:00:00.000Z'
+  const t2 = '2026-12-18T02:00:00.000Z'
+  const parsed = parseLedgerText([
+    record('session-a', 1, t1, bucket(100)),
+    record('session-a', 2, t2, bucket(200)),
+  ].map((row) => JSON.stringify(row)).join('\n'))
+  const rows = parsed.rows.filter((row) => row.session === 'session-a')
+  const voided = new Map()
+  const evenTurns = [{ type: 'turn/end', time: Date.parse(t1) }, { type: 'turn/end', time: Date.parse(t2) }]
+  const onlySecond = [{ type: 'turn/end', time: Date.parse(t2) }]
+  assert.equal(ledgerRowKey(rows[0]), ledgerRowKey(parseLedgerText(JSON.stringify(record('session-a', 1, t1, bucket(100)))).rows[0]))
+
+  assert.equal(reconcileVoidedRows(rows, onlySecond, voided, '2026-12-18T03:00:00.000Z'), 1)
+  assert.equal(voided.size, 1)
+  assert.equal(voided.has(ledgerRowKey(rows[0])), true)
+  assert.equal(voided.get(ledgerRowKey(rows[0])).turn, 1)
+
+  const report = buildLedgerReport(rows, {
+    activeSessionIds: new Set(['session-a']),
+    priceRow: priceByTotal,
+    voidedKeys: new Set(voided.keys()),
+    now: Date.parse('2026-12-18T04:00:00.000Z'),
+  })
+  assert.equal(report.totals.turnCount, 1)
+  assert.equal(report.totals.voidedTurnCount, 1)
+  assert.equal(report.totals.tokens.total, 200)
+  assert.deepEqual(report.totals.costs, [{ currency: 'CNY', amount: 0.02 }])
+  assert.equal(report.sessions[0].turnCount, 1)
+  assert.equal(report.sessions[0].voidedTurnCount, 1)
+  assert.equal(report.sessions[0].turns.length, 2)
+  assert.equal(report.sessions[0].turns.filter((turn) => turn.voided === true).length, 1)
+  assert.equal(report.sessions[0].turns.find((turn) => turn.voided === true).turn, 1)
+  assert.equal(report.sessions[0].turns.find((turn) => turn.voided !== true).turn, 2)
+
+  assert.equal(reconcileVoidedRows(rows, evenTurns, voided), 1)
+  assert.equal(voided.size, 0)
+  const restored = buildLedgerReport(rows, {
+    activeSessionIds: new Set(['session-a']),
+    priceRow: priceByTotal,
+    voidedKeys: new Set(voided.keys()),
+  })
+  assert.equal(restored.totals.turnCount, 2)
+  assert.equal(restored.totals.voidedTurnCount, 0)
+  assert.equal(restored.totals.tokens.total, 300)
+})
+
+test('voided sidecar round-trips atomically and ignores malformed content', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-voids-'))
+  try {
+    const file = voidedStorePathOf(join(dir, 'ledger.jsonl'))
+    const map = new Map([['key-1', { session: 's', turn: 2, at: '2026-12-18T01:00:00.000Z', voidedAt: '2026-12-18T02:00:00.000Z', reason: 'turn-deleted' }]])
+    assert.equal(saveVoidedStore(file, map), true)
+    assert.equal(loadVoidedStore(file).get('key-1').turn, 2)
+    writeFileSync(file, '{not json')
+    assert.equal(loadVoidedStore(file).size, 0)
+    writeFileSync(file, JSON.stringify({ version: 1, voided: [] }))
+    assert.equal(loadVoidedStore(file).size, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the report route deducts a tidied turn after observing a rewritten session and pushes voided over SSE', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-reconcile-'))
+  try {
+    const t1 = '2026-12-18T01:00:00.000Z'
+    const t2 = '2026-12-18T02:00:00.000Z'
+    const ledger = join(dir, 'ledger.jsonl')
+    writeFileSync(ledger, [
+      record('session-live', 1, t1, bucket(100)),
+      record('session-live', 2, t2, bucket(200)),
+    ].map((row) => JSON.stringify(row)).join('\n') + '\n')
+
+    let snapshots = [{ header: { id: 'session-live', cwd: 'E:\\cc', createdAt: 111 }, revision: 'r1', eventCount: 20, sizeBytes: 1000 }]
+    let currentEvents = [{ type: 'turn/end', time: Date.parse(t1) }, { type: 'turn/end', time: Date.parse(t2) }]
+    const query = {
+      async listSessions() { return [{ header: { id: 'session-live', cwd: 'E:\\cc', createdAt: 111 }, live: true, persisted: true }] },
+      async readSession(id) {
+        if (id !== 'session-live') throw new Error('unknown session')
+        return { session: { id }, events: structuredClone(currentEvents) }
+      },
+    }
+    const persistence = {
+      root: join(dir, 'sessions'),
+      async list() { return snapshots },
+    }
+    const ctx = routeContext(query, persistence)
+    apply(ctx, { path: ledger, log: false })
+    const route = ctx.routes.find((item) => item.path === '/api/usage-ledger/ledger')
+    const eventsRoute = ctx.routes.find((item) => item.path === '/api/usage-ledger/events')
+
+    const first = responseRecorder()
+    await route.handler({ method: 'GET' }, first)
+    const before = JSON.parse(first.body)
+    assert.equal(before.totals.turnCount, 2)
+    assert.equal(before.totals.voidedTurnCount, 0)
+    assert.equal(before.totals.tokens.total, 300)
+
+    const stream = responseRecorder()
+    eventsRoute.handler({ method: 'GET', on() {} }, stream)
+
+    // dsh-session-tidy's rewrite: turn 1 is gone, turn 2 was renumbered to 1,
+    // and the session log stat shrinks. The old turn-2 timestamp is unchanged.
+    snapshots = [{ ...snapshots[0], revision: 'r2', eventCount: 10, sizeBytes: 500 }]
+    currentEvents = [{ type: 'turn/end', time: Date.parse(t2) }]
+
+    const second = responseRecorder()
+    await route.handler({ method: 'GET' }, second)
+    assert.equal(second.status, 200)
+    const after = JSON.parse(second.body)
+    assert.equal(after.totals.turnCount, 1)
+    assert.equal(after.totals.voidedTurnCount, 1)
+    assert.equal(after.totals.tokens.total, 200)
+    assert.equal(after.sessions[0].turnCount, 1)
+    assert.equal(after.sessions[0].voidedTurnCount, 1)
+    assert.equal(after.sessions[0].turns.length, 2)
+    const voidedRows = after.sessions[0].turns.filter((turn) => turn.voided === true)
+    assert.equal(voidedRows.length, 1)
+    assert.equal(voidedRows[0].turn, 1)
+    assert.equal(voidedRows[0].tokens.total, 100)
+    assert.match(stream.chunks.join(''), /"reason":"voided"/u)
+    const sidecar = voidedStorePathOf(ledger)
+    assert.equal(existsSync(sidecar), true)
+    const saved = loadVoidedStore(sidecar)
+    assert.equal(saved.size, 1)
+    assert.equal([...saved.values()][0].session, 'session-live')
+
+    // A repeat request at the same revision stays deducted and does not change the sidecar again.
+    const repeated = responseRecorder()
+    await route.handler({ method: 'GET' }, repeated)
+    assert.equal(JSON.parse(repeated.body).totals.voidedTurnCount, 1)
+    assert.equal(loadVoidedStore(sidecar).size, 1)
+
+    // A new session-tidy backup triggers a recheck even when the rewritten log
+    // has a larger event count (e.g. later appends offset the removed events).
+    mkdirSync(join(dir, 'session-tidy-backups'), { recursive: true })
+    writeFileSync(join(dir, 'session-tidy-backups', 'session-live-turn-2-2026-12-24T10-00-00-000Z.jsonl.zstd'), 'backup')
+    snapshots = [{ ...snapshots[0], revision: 'r3', eventCount: 50, sizeBytes: 2000 }]
+    currentEvents = []
+    const third = responseRecorder()
+    await route.handler({ method: 'GET' }, third)
+    const finalReport = JSON.parse(third.body)
+    assert.equal(finalReport.totals.turnCount, 0)
+    assert.equal(finalReport.totals.voidedTurnCount, 2)
+    assert.equal(finalReport.totals.tokens.total, 0)
+    assert.equal(loadVoidedStore(sidecar).size, 2)
+    assert.ok((stream.chunks.join('').match(/"reason":"voided"/gu) ?? []).length >= 2)
+
+    stream.close()
+    ctx.cleanup()
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

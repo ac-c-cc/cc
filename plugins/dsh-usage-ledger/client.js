@@ -252,6 +252,7 @@ window.__ModuleLoader__.load({
         borderBottom: '0.5px solid var(--dsw-alias-border-l2, #ffffff1f)',
       },
       turnLast: { borderBottom: 'none' },
+      turnVoided: { opacity: 0.62 },
       turnTop: { display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: '10px' },
       turnName: { color: 'var(--dsw-alias-label-secondary, #b4b4b4)', fontVariantNumeric: 'tabular-nums' },
       turnCost: { flexShrink: 0, color: 'var(--dsw-alias-label-primary, #ededed)', fontVariantNumeric: 'tabular-nums', fontWeight: 500 },
@@ -668,6 +669,7 @@ window.__ModuleLoader__.load({
       const totalCost = costsText(totals.costs)
       const rate = cacheRate(tokens)
       const unpricedNote = totals.unpriced > 0 ? ' · ' + totals.unpriced + ' 轮未计价' : ''
+      const voidedNote = totals.voidedTurnCount > 0 ? ' · 已冲减 ' + totals.voidedTurnCount + ' 轮' : ''
       const inputTokens = tokens.uncachedInput + tokens.cacheRead + tokens.cacheWrite
       const totalParts = tokenParts(tokens.total)
       return h(
@@ -678,7 +680,7 @@ window.__ModuleLoader__.load({
             h('div', { style: ledgerStyles.summaryBlock, key: 'cost' }, [
               h('span', { style: ledgerStyles.summaryLabel }, '全部费用'),
               h('span', { style: ledgerStyles.summaryValue, 'data-usage-ledger-total-cost': '' }, totalCost === null ? '—' : totalCost),
-              h('span', { style: ledgerStyles.summaryNote }, '含已删除会话' + unpricedNote),
+              h('span', { style: ledgerStyles.summaryNote, 'data-usage-ledger-voided-note': '' }, '含已删除会话' + unpricedNote + voidedNote),
             ]),
             h('div', { style: ledgerStyles.summaryBlock, key: 'tokens' }, [
               h('span', { style: ledgerStyles.summaryLabel }, '总 token'),
@@ -707,6 +709,7 @@ window.__ModuleLoader__.load({
 
     function TurnDetail(props) {
       const row = props.row
+      const voided = row.voided === true
       const parts = []
       if (Array.isArray(row.routes) && row.routes.length > 0) parts.push(row.routes.join(' + '))
       const reason = reasonLabel(row.reason)
@@ -720,15 +723,17 @@ window.__ModuleLoader__.load({
           + ' · 缓存命中 ' + tokenText(row.tokens.cacheRead)
           + ' · 缓存写入 ' + tokenText(row.tokens.cacheWrite)
           + ' · 输出 ' + tokenText(row.tokens.output)
+      const baseStyle = props.last === true ? Object.assign({}, ledgerStyles.turn, ledgerStyles.turnLast) : ledgerStyles.turn
       return h(
         'div',
         {
-          style: props.last === true ? Object.assign({}, ledgerStyles.turn, ledgerStyles.turnLast) : ledgerStyles.turn,
+          style: voided ? Object.assign({}, baseStyle, ledgerStyles.turnVoided) : baseStyle,
           'data-usage-ledger-turn': row.turn === null || row.turn === undefined ? '?' : String(row.turn),
+          'data-usage-ledger-voided': voided ? 'true' : undefined,
         },
         [
           h('div', { style: ledgerStyles.turnTop, key: 'top' }, [
-            h('span', { style: ledgerStyles.turnName, key: 'name' }, '第 ' + (row.turn ?? '?') + ' 轮 · ' + dateTimeText(row.at)),
+            h('span', { style: ledgerStyles.turnName, key: 'name' }, '第 ' + (row.turn ?? '?') + ' 轮 · ' + dateTimeText(row.at) + (voided ? ' · 已冲减' : '')),
             h('span', { style: ledgerStyles.turnCost, key: 'cost', title: row.cost && row.cost.priceFrom ? '价目自 ' + dateTimeText(row.cost.priceFrom) : undefined }, money(row.cost) ?? '—'),
           ]),
           h('div', { style: ledgerStyles.turnMeta, key: 'route' }, parts.length > 0 ? parts.join(' · ') : '路由未记录'),
@@ -746,6 +751,7 @@ window.__ModuleLoader__.load({
       const notes = ['共 ' + session.turnCount + ' 轮']
       if (rate !== null) notes.push('缓存命中率 ' + rate + '%')
       if (session.unpriced > 0) notes.push(session.unpriced + ' 轮未计价')
+      if (session.voidedTurnCount > 0) notes.push(session.voidedTurnCount + ' 轮已冲减')
       notes.push('最新轮次在上')
       return h(
         'div',
@@ -775,6 +781,7 @@ window.__ModuleLoader__.load({
       const badges = []
       if (session.origin === 'subagent') badges.push('子代理')
       if (session.unpriced > 0) badges.push(session.unpriced + ' 轮未计价')
+      if (session.voidedTurnCount > 0) badges.push('已冲减 ' + session.voidedTurnCount + ' 轮')
       const subtitleParts = [session.turnCount + ' 轮']
       if (session.cwd) subtitleParts.push(session.cwd)
       if (session.lastAt) subtitleParts.push('最近 ' + dateTimeText(session.lastAt))
@@ -832,6 +839,7 @@ window.__ModuleLoader__.load({
       const cost = costsText(deleted.costs)
       const badges = [h('span', { style: ledgerStyles.badge, key: 'count' }, deleted.sessionCount + ' 个会话')]
       if (deleted.unpriced > 0) badges.push(h('span', { style: ledgerStyles.badge, key: 'unpriced' }, deleted.unpriced + ' 轮未计价'))
+      if (deleted.voidedTurnCount > 0) badges.push(h('span', { style: ledgerStyles.badge, key: 'voided' }, '已冲减 ' + deleted.voidedTurnCount + ' 轮'))
       return h('section', { style: ledgerStyles.section, 'data-usage-ledger-deleted': '' }, [
         h('div', { style: ledgerStyles.sectionHeader, key: 'header' }, [
           h('h3', { style: ledgerStyles.sectionTitle, key: 'title' }, '已删除'),

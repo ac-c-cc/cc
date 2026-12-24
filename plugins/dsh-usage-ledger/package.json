@@ -1,7 +1,7 @@
 {
   "name": "dsh-usage-ledger",
-  "version": "0.5.2",
-  "description": "DeepSeek Harness 的逐轮词元费用账本：每轮结束追加一行 JSONL，底边栏显示本会话费用与逐轮明细，设置页「总账本」按会话统计全部消耗并实时推送变更，删除的会话统一归入「已删除」栏。",
+  "version": "0.6.0",
+  "description": "DeepSeek Harness 的逐轮词元费用账本：每轮结束追加一行 JSONL，底边栏显示本会话费用与逐轮明细，设置页「总账本」按会话统计并实时推送；已删除会话归入「已删除」栏，session-tidy 删除单轮后同步冲减总账并保留审计标记。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

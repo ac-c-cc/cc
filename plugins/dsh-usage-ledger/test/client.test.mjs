@@ -529,3 +529,30 @@ test('the refresh button uses the three-character 刷新中 state and explicit a
   assert.match(css, /prefers-reduced-motion/)
   assert.match(JSON.stringify(refreshing.tree), /"aria-busy":true/)
 })
+
+test('voided ledger turns stay visible for audit while marked as deducted', async () => {
+  const { module } = await loadClientHalf()
+  const view = module.__internals.LedgerSettingsView
+  const report = reportFixture()
+  report.totals.voidedTurnCount = 1
+  report.sessions[0].voidedTurnCount = 1
+  report.sessions[0].turns[1].voided = true
+  const tree = view({
+    state: { phase: 'ready', report, error: null },
+    expanded: { 'active:session-live-0001': true },
+    pushState: 'live',
+    onRefresh: () => {},
+    onToggle: () => {},
+  })
+  const rendered = JSON.stringify(tree)
+  assert.match(rendered, /已冲减 1 轮/)
+  const voidedRows = []
+  walkRendered(tree, (node) => {
+    if (node.props && node.props['data-usage-ledger-voided'] === 'true') voidedRows.push(node)
+  })
+  assert.equal(voidedRows.length, 1)
+  const text = JSON.stringify(voidedRows[0])
+  assert.match(text, /已冲减/)
+  assert.match(text, /第 1 轮/)
+  assert.match(text, /"opacity":0\.62/)
+})

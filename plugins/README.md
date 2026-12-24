@@ -6,7 +6,7 @@ DSH 本地插件按区域分目录维护；每个目录都是独立的 npm 包�
 
 |区域|插件|版本|入口/能力|
 |-|-|-|-|
-|用量与费用|[dsh-usage-ledger](dsh-usage-ledger/README.zh.md)|0.5.2|底边栏费用胶囊、设置页总账本、SSE 变更推送、标题缓存、刷新交互动效|
+|用量与费用|[dsh-usage-ledger](dsh-usage-ledger/README.zh.md)|0.6.0|底边栏费用胶囊、设置页总账本、SSE 变更推送、标题缓存、刷新交互动效、单轮删除同步冲减|
 |会话管理|[dsh-session-delete-local](dsh-session-delete-local/README.md)|0.4.4-local.1|删除会话到回收站、恢复/彻底删除|
 |模型兼容|[dsh-effort-shim](dsh-effort-shim/)|0.1.0|自动降级不支持的 reasoning\_effort|
 |Shell 执行|[dsh-shell-router](dsh-shell-router/README.zh.md)|0.1.1|`bash` 方言路由工具、`shell\\\_routes` 诊断|
