@@ -1,58 +1,34 @@
 # dsh-session-delete-local
 
-> **本地精简分支（基于 `@hualiong/dsh-session-delete@0.4.4`，MIT）**
-> 保留原有「侧栏会话行 `…` → 删除会话 → 确认弹窗」界面；
-> 删除改为**移入本机回收站**（`$DSH_HOME/session-trash/`），回收站已整合进 **设置 → 回收站** 页面，可恢复或彻底删除（彻底删除前二次确认）；
-> 移除了 `session_list` / `session_delete` 两个 agent 工具及配置开关（原 Config 里 `exposeAgentTools`），
-> 移除了 `@deepseek-ai/dsh-home-paths`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/schemastery` 依赖，
-> 客户端只使用宿主提供的 `react`，不再 `require` `@deepseek-ai/dsh-client-store` 与 `@deepseek-ai/dsh-client-ui-primitives`；
-> 不声明 `engines.dsh`。已安装到 desktop profile（link 到本目录）。
-> 仍依赖宿主内部服务/插槽（`sessions`、`workspaceRegistry`、`storageDomain`、`sessionQuery`、`webServer`、`sidebar.workspaces.session.menu.item`、`shell.overlay` 等），DSH 大版本改动这些接口时仍需适配。
-
-**在 DeepSeek Harness 界面里安全地彻底删除会话。** 在侧栏会话行 "..." 菜单内添加"删除会话"项，点击后出现确认弹窗；确认后会先停止该会话正在运行的任务，再删除会话日志、投影缓存与工作区记账。可在web中使用，并且理论上兼容一切web套壳的客户端。
-
-## 安装
-
-```shell
-dsh plugin --profile <profile> add @hualiong/dsh-session-delete
-```
-
-也可以直接从仓库安装：`dsh plugin --profile <profile> add github:hualiong/dsh-session-delete`，或在插件页面的“添加插件”里手动输入包名／仓库地址。
+> 本地合一插件：基于 `@hualiong/dsh-session-delete@0.4.4`（MIT）的精简回收站版，并整合 `dsh-session-tidy`（作者：大肥鲸，MIT）的单轮删除能力。一个插件负责整会话删除与单轮删除，不再需要同时安装 `dsh-session-tidy`。
 
 ## 功能
 
-- 侧栏会话行 "..." 菜单原生"删除会话"项
-- 确认弹窗（`Modal`）
-- 删除链路：会话目录 + 投影缓存 + 工作区记账 + pin 记录（经活动 storageDomain，内存/磁盘一致）
-- 删除前先经官方 `workspace/session-stop` 事件停止会话及其后代名下的运行中任务（运行回合、后台任务、定时提醒、子代理）
-- **级联删除**：删除一个会话时，其全部子代理后代（任意深度）一并删除，且只跟随 `origin: subagent` 的子代理关系；Agent 工具在任一后代忙碌时整体拒绝，不会留下半棵树
-- 删除后向客户端广播 `api-session/removed`，侧栏对应行立即消失
-- 删除接口只接受同源 `application/json` POST，并限制请求体大小，跨站页面无法直接调用
-- 删除**当前**会话后与原生归档行为一致：调用 `uiWorkspace.clearMain()` 清空主视图，界面停在空会话（选择工作区那一页），而不是自动新开一个会话
-- 可选暴露两个 agent 工具（默认开启，可在下面说的详细页里开关）：
-  - `session_list`：按工作区分组浏览可见会话，可钻取到单个工作区的会话列表
-  - `session_delete`：删除会话；拒绝删除调用者自己、拒绝删除运行中的会话
-- **本插件自己的详细页开关**：插件页 → **会话删除** 所在行右侧 **Configure** → "向 Agent 暴露会话工具"，拨动即生效。行页的 key 是 `<bundle 包名>#<行 id>`，本插件按两种发行形态各登记一次（套件内为 `@hualiong/dsh-plugin-suite#session-delete`，单独安装为 `@hualiong/dsh-session-delete#session-delete`）；未被行认领的 key 不会产生任何界面
-- 界面删除路径始终可用，不受 `exposeAgentTools` 影响
+- **删除会话**：侧栏会话行 `…` → 「删除会话」，确认后先停止该会话及子代理的运行中任务，再把会话日志、投影缓存、工作区记账与 pin 移入 `$DSH_HOME/session-trash/` 回收站，可在「设置 → 回收站」恢复或彻底删除。
+- **删除本轮**：任意已完成轮次尾部有「删除本轮」按钮，确认后从会话日志永久移除该轮的用户消息、步骤、工具调用与回答，后续轮次保留并自动顺延编号；删除前自动停止当前工作并备份原始日志到 `$DSH_HOME/session-tidy-backups/`，写后经宿主 Session 重放校验。
+- 删除单轮是日志改写而非回收站删除，**不可通过回收站恢复**；只移除日志事件，不清理附件、spill 文件或子代理会话。
+- 单轮删除的日志改写在宿主侧原子执行，校验/重写/重放出错会回滚原日志；分叉会话、正在运行的轮次及存在无法安全重映射的后续压缩等记录时会拒绝删除并保持原样。
+- 单轮删除会对账后续事件引用：`sourceEventSeqs`、`surfaceOp`、`headerSeq`、`throughSeq`、`messageSeqs` 以及翻译插件的 `plugin:translator/result.data.requestSeq`；现在会按删除区间正确重映射，真正指向被删事件的引用仍会被安全拒绝。
+- 整会话删除的客户端入口仍为会话行菜单；单轮删除入口为轮次尾部；二者共用同一确认弹层与错误反馈。
 
-## 运行时依赖
+## 文件
 
-宿主半边 `src/index.js` 静态 import 两个由 DSH 运行时提供的包，按官方工具插件的口径声明为**可选 peerDependencies**（不从 registry 安装，由 DSH 的安装体解析表提供）：
+- `src/index.js`：Host — 整会话回收站删除/恢复/彻底清理、HTTP 路由。
+- `src/turn-delete.js`：Host — 单轮删除、重放校验、原子改写。
+- `host/log.js`、`host/delete-session.js`：从 `dsh-session-tidy` 并入的日志重映射与会话辅助（MIT，见 `LICENSE.dsh-session-tidy`）。
+- `src/client.js`：Web 客户端 — 会话菜单项、轮次尾部按钮、共用的确认弹窗、回收站设置页。
+- `host/log.test.mjs`：单轮删除逻辑的合成回归测试；真实样本测试在缺少私有 fixture 时跳过。
 
-- `@deepseek-ai/dsh-home-paths`：**普通 dependencies**（`0.2.0-rc.2`）。它曾被放在 `devDependencies` 里，从 registry 安装套件时触发 `ERR_MODULE_NOT_FOUND`（详见套件 README 的 `0.3.6` 记录），因此留在 `dependencies`。
-- `@deepseek-ai/schemastery`（`Config` schema）与 `@deepseek-ai/dsh-tools`（`defineTool`）：参考已发布的第三方插件（如 `dsh-rewind-plugin`）的写法，写在 `peerDependencies` + `peerDependenciesMeta.optional`，由 DSH 侧解析。
+## 接口
 
-客户端半边用 `window.__ModuleLoader__` 的 `require` 取 `react` / `@deepseek-ai/dsh-client-store` / `@deepseek-ai/dsh-client-ui-primitives`，这些同样由 DSH 的客户端模块表提供，不经过 npm 解析。
+- `POST /__session-delete/delete`：整会话移入回收站。
+- `POST /__session-delete/delete-turn`：删除单轮（JSON `{sessionId, turn}`，并带 `x-dsh-session-delete: delete-turn` 确认头）。
+- `GET /__session-delete/trash/list`、`POST /__session-delete/trash/restore`、`POST /__session-delete/trash/purge`、`POST /__session-delete/trash/clear`：回收站操作。
 
-本插件依赖较新的 DSH：级联删除用的 `api-session/removed` 事件与配置页用的 `plugins.row.config` 槽位都是近期才有的。`0.4.4` 起以 `engines.dsh: ^0.3.0-rc.1` 声明兼容下限——宿主的兼容性 preflight 见到 `engines.dsh` 就只按它判定（上面的 peer 范围退化为 npm 元数据），装旧版 DSH 的 profile 请停留在 `0.4.1`～`0.4.3`。
+## 兼容与测试
 
-> **`0.4.4` 改名（breaking）**：行 id 由内部代号 `chameleon-session-delete` 对齐为 `session-delete`，宿主端点由 `POST /__chameleon/session/delete` 改为 `POST /__session-delete/delete`。为旧行 id 写过 profile patch 覆盖的（包括插件管理器写入的），升级时把 `- id: chameleon-session-delete` 改成 `- id: session-delete` 即可；未写过覆盖的无需动作。0.4.x 以前的消费者请留在旧版。
+避免引用旧 `dsh-session-tidy` 插件；桌面 profile 只安装并链接本目录。客户端只使用宿主 `react`，不引入 npm 客户端依赖；宿主文件使用 Node 内置 `zlib` 的 zstd 能力。
 
-## 截图
-
-<table>
-  <tr>
-    <td><img width="571" height="387" align="center" src="https://github.com/user-attachments/assets/56a43ac4-c18d-4b16-ae43-e05004c8e081" /></td>
-    <td><img width="764" height="571" align="center" src="https://github.com/user-attachments/assets/a97b9e2f-ba8d-415c-b836-2399e636e77c" /></td>
-  </tr>
-</table>
+```powershell
+$env:ELECTRON_RUN_AS_NODE='1'; & $env:DSH_NODE_EXECUTABLE --test host/log.test.mjs
+```

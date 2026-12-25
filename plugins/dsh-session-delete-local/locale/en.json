@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session Delete",
-    "description": "Delete a session — log, projection cache and workspace accounting — from the session row menu, cascading through its subagent sessions."
+    "description": "Delete a whole session to the recycle bin, or permanently remove one completed turn from its log — both behind confirmation."
   }
 }

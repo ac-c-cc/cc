@@ -31,6 +31,13 @@ window.__ModuleLoader__.load({
       'dialog.deleteDesc': '将先停止该会话运行中的任务，再把它和全部子代理会话移入回收站（会话日志、统计与工作区记账）。之后可以在「设置 → 回收站」中恢复。',
       'dialog.failed': '删除失败',
       'menu.delete': '删除会话',
+      'turn.delete': '删除本轮',
+      'dialog.turnTitle': '删除本轮？',
+      'dialog.turnConfirm': '删除本轮',
+      'dialog.turnDeleting': '正在删除本轮…',
+      'dialog.turnTarget': '目标轮次：',
+      'dialog.turnDesc': '该轮的用户消息、步骤、工具调用与回答将从会话日志中永久移除，后续轮次保留并自动顺延编号。若会话正在生成，会先停止当前工作。此操作无法恢复。',
+      'dialog.turnFailed': '删除本轮失败',
       'trash.button': '回收站',
       'trash.title': '回收站',
       'trash.desc': '移入回收站的会话可在这里恢复；彻底删除后无法恢复。',
@@ -64,6 +71,13 @@ window.__ModuleLoader__.load({
       'dialog.deleteDesc': 'This will stop the session\'s running work, then move it and all of its subagent sessions to the recycle bin (session log, statistics and workspace accounting). You can restore them later from Settings → Recycle Bin.',
       'dialog.failed': 'Delete failed',
       'menu.delete': 'Delete session',
+      'turn.delete': 'Delete this turn',
+      'dialog.turnTitle': 'Delete this turn?',
+      'dialog.turnConfirm': 'Delete this turn',
+      'dialog.turnDeleting': 'Deleting this turn…',
+      'dialog.turnTarget': 'Target turn: ',
+      'dialog.turnDesc': 'All messages, steps, tool calls and the answer of this turn are permanently removed from the session log. Later turns are kept and renumbered. If the session is generating, its current work is stopped first. This cannot be undone.',
+      'dialog.turnFailed': 'Delete turn failed',
       'trash.button': 'Recycle Bin',
       'trash.title': 'Recycle Bin',
       'trash.desc': 'Sessions in the recycle bin can be restored here. Permanent deletion cannot be undone.',
@@ -158,6 +172,36 @@ window.__ModuleLoader__.load({
       boxShadow: 'var(--dsw-elevation-prominent, 0 12px 40px rgba(0, 0, 0, 0.35))',
     }
 
+    const TURN_DELETE_CSS = `
+.dsdl-turn-del {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #8a8a8e);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  opacity: .35;
+  transition: opacity .15s ease, color .15s ease;
+}
+.dsdl-turn-del:hover, .dsdl-turn-del:focus-visible {
+  opacity: 1;
+  color: var(--dsw-alias-state-error-primary, #e5484d);
+}
+.dsdl-turn-del:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-error-primary, #e5484d);
+  outline-offset: 2px;
+}
+@media (max-width: 640px) { .dsdl-turn-del__label { display: none; } }
+@media (prefers-reduced-motion: reduce) { .dsdl-turn-del { transition: none; } }
+`
+
     // --- tiny shared snapshot store (replaces @deepseek-ai/dsh-client-store) ------
 
     let deleteRequest = null
@@ -185,6 +229,24 @@ window.__ModuleLoader__.load({
         try { data = await res.json() } catch { /* empty body reads as {} */ }
         if (!res.ok || !data.ok) throw new Error(data.error || `delete failed (HTTP ${res.status})`)
       })
+    }
+
+    async function deleteTurnViaHost(sessionId, turn) {
+      const res = await fetch('/__session-delete/delete-turn', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-dsh-session-delete': 'delete-turn',
+        },
+        body: JSON.stringify({ sessionId, turn }),
+      })
+      let data = {}
+      try { data = await res.json() } catch { /* empty body */ }
+      if (!res.ok || data.ok !== true) {
+        const error = data?.error
+        throw new Error(typeof error === 'string' ? error : error?.message || `delete turn failed (HTTP ${res.status})`)
+      }
+      return data
     }
 
     async function trashApi(path, options) {
@@ -288,9 +350,52 @@ window.__ModuleLoader__.load({
         if (wasCurrent) uiWorkspace.clearMain()
       }
 
-      ctx.effect(() => ctx.locale.register(NS, { zh: zhDict, en: enDict }))
+      const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-      const dialogInjected = () => ({ sessions, deleteSession })
+      // Single-turn deletion rewrites the log; reopen the rewritten Session in
+      // place so the UI does not keep showing the removed turn.
+      const deleteTurn = async (sessionId, turn) => {
+        const wasCurrent = (sessions.list.getSnapshot().byId[sessionId]?.retainedBy.mainView ?? 0) > 0
+        await deleteTurnViaHost(sessionId, turn)
+        const stillCurrent = wasCurrent || uiWorkspace?.selection?.getSnapshot?.().sessionId === sessionId
+        if (!stillCurrent) {
+          try { if (typeof sessions?.refresh === 'function') await sessions.refresh() } catch { /* deletion succeeded */ }
+          return
+        }
+        if (!uiWorkspace || typeof uiWorkspace.clearMain !== 'function' || typeof uiWorkspace.openSession !== 'function') {
+          try { if (typeof sessions?.refresh === 'function') await sessions.refresh() } catch { /* deletion succeeded */ }
+          return
+        }
+        try {
+          uiWorkspace.clearMain()
+        } catch (error) {
+          console.warn('Session delete: clearing the current view failed:', error)
+          return
+        }
+        let lastError
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          await delay(150 + attempt * 50)
+          try { if (typeof sessions?.refresh === 'function') await sessions.refresh() } catch (error) { lastError = error }
+          try {
+            uiWorkspace.openSession(sessionId)
+            try { Promise.resolve(sessions?.refresh?.()).catch(() => {}) } catch { /* background refresh */ }
+            return
+          } catch (error) {
+            lastError = error
+          }
+        }
+        console.warn('Session delete: the session did not reopen in place:', lastError)
+      }
+
+      ctx.effect(() => ctx.locale.register(NS, { zh: zhDict, en: enDict }))
+      ctx.effect(() => {
+        const style = document.createElement('style')
+        style.textContent = TURN_DELETE_CSS
+        document.head.appendChild(style)
+        return () => style.remove()
+      }, 'session-delete: turn delete styles')
+
+      const dialogInjected = () => ({ sessions, deleteSession, deleteTurn })
 
       ctx.slots.inject(ITEM_SLOT, () => ctx.slots.register({
         name: ITEM_SLOT,
@@ -298,6 +403,12 @@ window.__ModuleLoader__.load({
         order: 900,
         locale: NS,
       }, DeleteSessionMenuItem))
+      ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+        name: 'conversation.chat.turnTail',
+        id: 'dsh-session-delete-turn',
+        order: 900,
+        locale: NS,
+      }, DeleteTurnTail))
       ctx.slots.inject(OVERLAY_SLOT, () => ctx.slots.register({
         name: OVERLAY_SLOT,
         id: DIALOG_ID,
@@ -340,22 +451,43 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    // --- per-turn delete action ---------------------------------------------------
+
+    function DeleteTurnTail({ turn, sessionId, t }) {
+      if (!sessionId || turn?.status !== 'closed' || !Number.isInteger(turn.turn)) return null
+      const label = t('turn.delete')
+      return React.createElement('div', {
+        style: { display: 'flex', justifyContent: 'flex-end', padding: '2px 8px 0' },
+      }, React.createElement('button', {
+        type: 'button',
+        className: 'dsdl-turn-del',
+        title: label,
+        'aria-label': label,
+        onClick: () => setDeleteRequest({ kind: 'turn', sessionId, turn: turn.turn }),
+      }, [
+        React.createElement(TrashIcon, { key: 'icon', size: 16 }),
+        React.createElement('span', { key: 'label', className: 'dsdl-turn-del__label' }, label),
+      ]))
+    }
+
     // --- dialog ---------------------------------------------------------------------
 
-    function DeleteSessionDialog({ sessions, deleteSession, t }) {
+    function DeleteSessionDialog({ sessions, deleteSession, deleteTurn, t }) {
       const request = useDeleteRequest()
       if (request === null) return null
       return React.createElement(DeleteConfirmForm, {
-        key: request.sessionId,
+        key: request.kind === 'turn' ? `${request.sessionId}#turn-${request.turn}` : request.sessionId,
         request,
         sessions,
         deleteSession,
+        deleteTurn,
         onSettle: () => setDeleteRequest(null),
         t,
       })
     }
 
-    function DeleteConfirmForm({ request, sessions, deleteSession, onSettle, t }) {
+    function DeleteConfirmForm({ request, sessions, deleteSession, deleteTurn, onSettle, t }) {
+      const isTurn = request.kind === 'turn'
       const summary = sessions.list.getSnapshot().byId[request.sessionId]
       const name = summary?.title || summary?.displayTitle || t('dialog.untitled')
       const running = summary?.running === true
@@ -378,16 +510,23 @@ window.__ModuleLoader__.load({
       const confirm = useCallback(() => {
         setDeleting(true)
         setError(null)
-        deleteSession(request.sessionId).then(() => {
+        const performDelete = isTurn
+          ? deleteTurn(request.sessionId, request.turn)
+          : deleteSession(request.sessionId)
+        performDelete.then(() => {
           setDeleting(false)
           onSettle()
         }).catch((reason) => {
           setDeleting(false)
           setError(reason instanceof Error ? reason.message : String(reason))
         })
-      }, [deleteSession, onSettle, request.sessionId])
+      }, [deleteSession, deleteTurn, isTurn, onSettle, request.sessionId, request.turn])
 
-      const description = running ? t('dialog.runningDesc') : t('dialog.deleteDesc')
+      const title = isTurn ? t('dialog.turnTitle') : t('dialog.title')
+      const description = isTurn ? t('dialog.turnDesc') : running ? t('dialog.runningDesc') : t('dialog.deleteDesc')
+      const confirmLabel = isTurn ? t('dialog.turnConfirm') : t('dialog.confirm')
+      const busyLabel = isTurn ? t('dialog.turnDeleting') : t('dialog.deleting')
+      const failedLabel = isTurn ? t('dialog.turnFailed') : t('dialog.failed')
 
       return React.createElement('div', {
         key: 'backdrop',
@@ -409,7 +548,7 @@ window.__ModuleLoader__.load({
             key: 'title',
             id: 'session-delete-title',
             style: { margin: 0, fontSize: 16, lineHeight: '24px', fontWeight: 500, color: 'var(--dsw-alias-label-primary, inherit)' },
-          }, t('dialog.title')),
+          }, title),
           React.createElement('button', {
             key: 'close',
             type: 'button',
@@ -446,13 +585,14 @@ window.__ModuleLoader__.load({
         }, description),
         React.createElement('div', { key: 'body', style: { display: 'flex', flexDirection: 'column', minWidth: 0, marginTop: 8, padding: '0 24px' } }, [
           React.createElement('div', { key: 'meta', style: metaStyle },
-            t('dialog.session'), name,
+            isTurn ? t('dialog.turnTarget') : t('dialog.session'),
+            isTurn ? String(request.turn) : name,
             React.createElement(React.Fragment, null,
               React.createElement('br'),
               t('dialog.sessionId'), request.sessionId)),
           running ? React.createElement('div', { key: 'warn', style: warnStyle }, t('dialog.runningWarn')) : null,
-          deleting ? React.createElement('div', { key: 'busy', style: statusStyle }, t('dialog.deleting')) : null,
-          error ? React.createElement('div', { key: 'err', style: errStyle, role: 'alert' }, `${t('dialog.failed')}: ${error}`) : null,
+          deleting ? React.createElement('div', { key: 'busy', style: statusStyle }, busyLabel) : null,
+          error ? React.createElement('div', { key: 'err', style: errStyle, role: 'alert' }, `${failedLabel}: ${error}`) : null,
         ]),
         React.createElement('div', { key: 'footer', style: { display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 8, marginTop: 20, padding: '0 24px' } }, [
           React.createElement(DialogButton, {
@@ -466,7 +606,7 @@ window.__ModuleLoader__.load({
             variant: 'primary',
             disabled: deleting,
             onClick: confirm,
-          }, deleting ? t('dialog.deleting') : t('dialog.confirm')),
+          }, deleting ? busyLabel : confirmLabel),
         ]),
       ]))
     }

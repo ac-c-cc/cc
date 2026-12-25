@@ -1,5 +1,5 @@
 {
   "meta": {
-    "description": "DeepSeek Harness 的逐轮词元费用账本：每轮结束追加一行 JSONL，底边栏显示本会话费用与逐轮明细，设置页「总账本」按会话统计并实时推送；已删除会话归入「已删除」栏，session-tidy 删除单轮后同步冲减总账并保留审计标记。"
+    "description": "DeepSeek Harness 的逐轮词元费用账本：每轮结束追加一行 JSONL，底边栏显示本会话费用与逐轮明细，设置页「总账本」按会话统计并实时推送；已删除会话归入「已删除」栏，dsh-session-delete-local 删除单轮后同步冲减总账并保留审计标记。"
   }
 }

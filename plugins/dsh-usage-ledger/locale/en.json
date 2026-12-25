@@ -1,5 +1,5 @@
 {
   "meta": {
-    "description": "A per-turn token cost ledger for DeepSeek Harness: appends one JSONL row per turn, shows the Session cost pill and turn details under the composer, and adds a General ledger to Settings with its own ledger icon, per-Session breakdowns, live push updates, deleted Sessions grouped under Deleted, and synced deductions when session-tidy deletes a single turn."
+    "description": "A per-turn token cost ledger for DeepSeek Harness: appends one JSONL row per turn, shows the Session cost pill and turn details under the composer, and adds a General ledger to Settings with its own ledger icon, per-Session breakdowns, live push updates, deleted Sessions grouped under Deleted, and synced deductions when dsh-session-delete-local deletes a single turn."
   }
 }

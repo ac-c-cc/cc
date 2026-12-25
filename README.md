@@ -28,7 +28,7 @@
 | 区域 | 目录 | 用途 |
 |---|---|---|
 | 用量与费用 | [`plugins/dsh-usage-ledger/`](plugins/dsh-usage-ledger/) | 逐轮 token/费用账本、本会话面板、设置页「总账本」、SSE 变更推送 |
-| 会话管理 | [`plugins/dsh-session-delete-local/`](plugins/dsh-session-delete-local/) | 侧栏删除会话（含子代理）并移入回收站，可恢复或彻底删除 |
+| 会话管理 | [`plugins/dsh-session-delete-local/`](plugins/dsh-session-delete-local/) | 合一插件：侧栏删除会话（含子代理）并移入回收站/恢复；已完成轮次「删除本轮」永久移除单轮并顺延编号 |
 | 模型兼容 | [`plugins/dsh-effort-shim/`](plugins/dsh-effort-shim/) | 把模型不支持的推理强度转为声明默认值，修复恢复会话报错 |
 | Shell 执行 | [`plugins/dsh-shell-router/`](plugins/dsh-shell-router/) | Windows PowerShell/Git Bash 方言感知路由、降级重试与遥测 |
 | 跨智能体回忆 | [`plugins/dsh-bridge-recall/`](plugins/dsh-bridge-recall/) | 只读 tool：按需查本机 Function bridge 的其他智能体历史片段 |
@@ -43,7 +43,7 @@ DSH 的逐轮费用账本插件（v0.6.0）：
 - **设置 → 总账本**：账本页图标、按会话汇总全部历史消耗、逐会话展开到每一轮；已不存在的会话归入「已删除」栏。页面通过 SSE 实时接收新账本行/标题/会话列表变更并自动刷新，也可手动刷新。手动刷新时按钮切换为三字「刷新中」、宽度由 50px 平滑过渡到 62px，带呼吸动画、按压缩放和悬停/焦点反馈，结果至少展示 520ms 避免瞬间闪回。
 - **标题缓存**：`~/.dsh/usage/token-ledger.titles.json` 是派生的会话标题索引；/ledger 不再同步回放所有会话日志，冷缓存先显示短会话 id，后台补齐标题后经 SSE 刷新。热打开约 20ms 级。
 - **文件**：每轮结束向 `~/.dsh/usage/token-ledger.jsonl` 追加一行；费用按每轮结束时刻生效的价目档位计算，改价后历史轮次自动重算。
-- **单轮删除冲减**：`dsh-session-tidy` 删除单轮后，按会话日志中仍存在的 `turn/end` 时间戳对账；被删除的轮次从总费用/token/总轮次扣除，原记录保留并以「已冲减」标注。整会话删除仍归「已删除」栏；`dsh-rewind-plugin` 的回退不冲减。
+- **单轮删除冲减**：`dsh-session-delete-local`（已并入原 tidy 单轮能力）删除单轮后，按会话日志中仍存在的 `turn/end` 时间戳对账；被删除的轮次从总费用/token/总轮次扣除，原记录保留并以「已冲减」标注。整会话删除仍归「已删除」栏；`dsh-rewind-plugin` 的回退不冲减。
 - **配置**：profile 的 `cordis.patch.yml` 可覆盖 `prices`、`path`、`includeSubagents` 等配置。
 
 ```powershell
@@ -73,7 +73,7 @@ node --test test/usage-ledger.test.mjs test/client.test.mjs test/report.test.mjs
 
 ## 其他本地插件
 
-- [`dsh-session-delete-local`](plugins/dsh-session-delete-local/README.md)：v0.4.4-local.1，本地精简分支；无第三方依赖，不改上游。
+- [`dsh-session-delete-local`](plugins/dsh-session-delete-local/README.md)：v0.5.0-local.1，二合一本地插件：整会话移入回收站，单轮删除改写日志（支持 `requestSeq` 重映射、写前备份/写后重放校验）；旧 `dsh-session-tidy` 已并入并卸载。
 - `dsh-effort-shim`：v0.1.0，无 `engines.dsh` 上限；自动把 `auto` 等不支持的 `reasoning_effort` 降到模型声明的默认档位。
 - `dsh-shell-router`：v0.1.1，提供 `bash` 工具（方言路由、失败翻译降级）与 `shell_routes` 诊断工具。
 - `dsh-bridge-recall`：v0.1.0，提供 `bridge_recall` 只读按需召回工具；默认访问 `http://127.0.0.1:8765/v2/recall`。

@@ -28,6 +28,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { registerTurnDeletion } from './turn-delete.js'
 
 const name = 'session-delete'
 
@@ -708,7 +709,10 @@ function apply(ctx) {
     })
   }
 
-  ctx.inject(['webServer'], (sub) => registerHttp(sub.webServer, sub))
+  ctx.inject(['webServer'], (sub) => {
+    registerHttp(sub.webServer, sub)
+    registerTurnDeletion(sub)
+  })
 }
 
 // The deletion engine is exported for the test suite; the plugin entry is `apply`.
