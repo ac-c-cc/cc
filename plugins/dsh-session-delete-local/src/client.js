@@ -376,14 +376,17 @@ window.__ModuleLoader__.load({
       // turn made the document shorter); do not clear/reopen the main view.
       const restoreScroll = async (saved, session) => {
         if (saved === null) return
+        // At the tail the resynced view is already pinned to the new floor;
+        // the normal follow-tail policy keeps it there with no wait required.
         const wasAtEnd = saved.top >= saved.max - 2
+        if (wasAtEnd) return
         await nextFrame()
         await nextFrame()
 
         // If the reader had paged into older history, resync starts again from
         // the newest window. Add those older pages back through the public
         // Session API until the saved offset exists in the rebuilt document.
-        if (!wasAtEnd && session && typeof session.loadOlder === 'function') {
+        if (session && typeof session.loadOlder === 'function') {
           for (let page = 0; page < 12; page += 1) {
             const el = visibleConversationScroll()
             if (el && Math.max(0, el.scrollHeight - el.clientHeight) >= saved.top - 1) break
@@ -403,31 +406,25 @@ window.__ModuleLoader__.load({
           }
         }
 
-        const deadline = Date.now() + 5000
-        let stableSince = null
+        // Restore the reading offset. A reader scrolled away from the tail has
+        // already handed scroll ownership to the saved-position policy, so a
+        // few confirm frames are enough; no long settling delay is needed.
+        let held = 0
         let lastHeight = -1
-        while (Date.now() < deadline) {
+        for (let frame = 0; frame < 24; frame += 1) {
           await nextFrame()
           const el = visibleConversationScroll()
-          if (!el) { stableSince = null; continue }
+          if (!el) { held = 0; continue }
           const max = Math.max(0, el.scrollHeight - el.clientHeight)
-          const target = wasAtEnd ? max : Math.min(saved.top, max)
-          const before = el.scrollTop
-          if (Math.abs(before - target) > 0.5) el.scrollTop = target
+          const target = Math.min(saved.top, max)
+          if (Math.abs(el.scrollTop - target) > 0.5) el.scrollTop = target
           if (Math.abs(el.scrollLeft - saved.left) > 0.5) el.scrollLeft = saved.left
-          // The Conversation view can apply its own bottom/anchor correction
-          // for a few frames after the rebuilt history paints. Keep ownership
-          // of the viewport until position and content height stay put for a
-          // sustained window, not merely three frames.
-          const stable = el.scrollHeight === lastHeight
-            && el.scrollHeight > el.clientHeight
-            && Math.abs(before - target) <= 1
-            && Math.abs(el.scrollTop - target) <= 1
-          if (stable) {
-            if (stableSince === null) stableSince = Date.now()
-            if (Date.now() - stableSince >= 400) break
+          const settled = el.scrollHeight === lastHeight && Math.abs(el.scrollTop - target) <= 1
+          if (settled) {
+            held += 1
+            if (held >= 3) break
           } else {
-            stableSince = null
+            held = 0
           }
           lastHeight = el.scrollHeight
         }

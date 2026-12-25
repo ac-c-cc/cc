@@ -21,8 +21,16 @@ export const ZSTD_MAGIC = 4247762216
 
 const ZSTD_DESCRIPTOR_RESERVED_BITS = 0b11000
 const CHECKSUM_FLAG = constants.ZSTD_c_checksumFlag
+const COMPRESSION_LEVEL = constants.ZSTD_c_compressionLevel
 const CHECKSUM_OPTIONS =
-  typeof CHECKSUM_FLAG === 'number' ? { params: { [CHECKSUM_FLAG]: 1 } } : {}
+  typeof CHECKSUM_FLAG === 'number'
+    ? { params: {
+        [CHECKSUM_FLAG]: 1,
+        // Rewriting a long session is interactive: level 1 cuts the re-encode
+        // cost by more than half while keeping checksums and valid zstd frames.
+        ...(typeof COMPRESSION_LEVEL === 'number' ? { [COMPRESSION_LEVEL]: 1 } : {}),
+      } }
+    : {}
 const CONSERVATIVE_EVENT_TYPES = new Set([
   'image/offload',
   'feedback/message-delete',

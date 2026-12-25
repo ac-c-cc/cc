@@ -304,14 +304,14 @@ async function deleteTurn(ctx, tracker, sessionId, turn) {
     await backupSessionLog(location.root, sessionId, `turn-${turn}`, attempt.original)
     await writeFileAtomic(location.file, attempt.next)
     written = true
-    const reread = decodeSessionLog(await fsp.readFile(location.file))
-    if (
-      reread.events.length !== attempt.plan.events.length ||
-      reread.headerLine !== attempt.decoded.headerLine
-    ) {
-      throw new Error('rewritten log does not read back as planned')
+    // The artifact was already decoded/planned and replay-validated. Verify
+    // that the atomic write landed byte-for-byte instead of decoding and
+    // replaying the entire multi-megabyte log a second time; rollback path
+    // below still restores the original if the write differs.
+    const landed = await fsp.readFile(location.file)
+    if (!landed.equals(attempt.next)) {
+      throw new Error('rewritten log bytes do not match the validated artifact')
     }
-    verifyReplay(ctx, sessionId, reread.events, reread.header)
   } catch (error) {
     if (written) {
       try {
