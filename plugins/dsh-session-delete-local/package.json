@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-delete-local",
-  "version": "0.5.0-local.1",
+  "version": "0.5.1-local.1",
   "description": "会话删除（本地合一版）：侧栏「…」菜单删除整个会话并移入回收站；任意已完成轮次可「删除本轮」，从会话日志永久移除该轮并顺延后续编号。",
   "type": "module",
   "license": "MIT",

@@ -73,7 +73,7 @@ node --test test/usage-ledger.test.mjs test/client.test.mjs test/report.test.mjs
 
 ## 其他本地插件
 
-- [`dsh-session-delete-local`](plugins/dsh-session-delete-local/README.md)：v0.5.0-local.1，二合一本地插件：整会话移入回收站，单轮删除改写日志（支持 `requestSeq` 重映射、写前备份/写后重放校验）；旧 `dsh-session-tidy` 已并入并卸载。
+- [`dsh-session-delete-local`](plugins/dsh-session-delete-local/README.md)：v0.5.1-local.1，二合一本地插件：整会话移入回收站，单轮删除改写日志（支持 `requestSeq` 重映射、写前备份/写后重放校验）；旧 `dsh-session-tidy` 已并入并卸载。 删除单轮后在当前会话内原位 resync，不刷新侧栏列表、不重开主视图，并保持对话滚动位置（含恢复已加载的更早历史页）。
 - `dsh-effort-shim`：v0.1.0，无 `engines.dsh` 上限；自动把 `auto` 等不支持的 `reasoning_effort` 降到模型声明的默认档位。
 - `dsh-shell-router`：v0.1.1，提供 `bash` 工具（方言路由、失败翻译降级）与 `shell_routes` 诊断工具。
 - `dsh-bridge-recall`：v0.1.0，提供 `bridge_recall` 只读按需召回工具；默认访问 `http://127.0.0.1:8765/v2/recall`。

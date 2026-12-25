@@ -351,40 +351,119 @@ window.__ModuleLoader__.load({
       }
 
       const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+      const nextFrame = () => new Promise((resolve) => {
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => resolve())
+        else setTimeout(resolve, 16)
+      })
 
-      // Single-turn deletion rewrites the log; reopen the rewritten Session in
-      // place so the UI does not keep showing the removed turn.
-      const deleteTurn = async (sessionId, turn) => {
-        const wasCurrent = (sessions.list.getSnapshot().byId[sessionId]?.retainedBy.mainView ?? 0) > 0
-        await deleteTurnViaHost(sessionId, turn)
-        const stillCurrent = wasCurrent || uiWorkspace?.selection?.getSnapshot?.().sessionId === sessionId
-        if (!stillCurrent) {
-          try { if (typeof sessions?.refresh === 'function') await sessions.refresh() } catch { /* deletion succeeded */ }
-          return
+      const visibleConversationScroll = () => {
+        const candidates = [...document.querySelectorAll('[data-conversation-scroll]')]
+        return candidates.find((el) => el.getClientRects().length > 0 && el.clientHeight > 0) ?? null
+      }
+
+      const captureScroll = () => {
+        const el = visibleConversationScroll()
+        if (!el) return null
+        return {
+          top: el.scrollTop,
+          left: el.scrollLeft,
+          max: Math.max(0, el.scrollHeight - el.clientHeight),
         }
-        if (!uiWorkspace || typeof uiWorkspace.clearMain !== 'function' || typeof uiWorkspace.openSession !== 'function') {
-          try { if (typeof sessions?.refresh === 'function') await sessions.refresh() } catch { /* deletion succeeded */ }
-          return
+      }
+
+      // Resyncing replaces the event window in the same Session object. Keep the
+      // viewport at the pixel offset the user had (clamping only if the removed
+      // turn made the document shorter); do not clear/reopen the main view.
+      const restoreScroll = async (saved, session) => {
+        if (saved === null) return
+        const wasAtEnd = saved.top >= saved.max - 2
+        await nextFrame()
+        await nextFrame()
+
+        // If the reader had paged into older history, resync starts again from
+        // the newest window. Add those older pages back through the public
+        // Session API until the saved offset exists in the rebuilt document.
+        if (!wasAtEnd && session && typeof session.loadOlder === 'function') {
+          for (let page = 0; page < 12; page += 1) {
+            const el = visibleConversationScroll()
+            if (el && Math.max(0, el.scrollHeight - el.clientHeight) >= saved.top - 1) break
+            const beforeHeight = el === null ? -1 : el.scrollHeight
+            try {
+              await session.loadOlder()
+            } catch {
+              break
+            }
+            let changed = false
+            for (let frame = 0; frame < 40; frame += 1) {
+              await nextFrame()
+              const now = visibleConversationScroll()
+              if (now !== null && now.scrollHeight !== beforeHeight) { changed = true; break }
+            }
+            if (!changed) break
+          }
         }
-        try {
-          uiWorkspace.clearMain()
-        } catch (error) {
-          console.warn('Session delete: clearing the current view failed:', error)
-          return
+
+        const deadline = Date.now() + 5000
+        let stableSince = null
+        let lastHeight = -1
+        while (Date.now() < deadline) {
+          await nextFrame()
+          const el = visibleConversationScroll()
+          if (!el) { stableSince = null; continue }
+          const max = Math.max(0, el.scrollHeight - el.clientHeight)
+          const target = wasAtEnd ? max : Math.min(saved.top, max)
+          const before = el.scrollTop
+          if (Math.abs(before - target) > 0.5) el.scrollTop = target
+          if (Math.abs(el.scrollLeft - saved.left) > 0.5) el.scrollLeft = saved.left
+          // The Conversation view can apply its own bottom/anchor correction
+          // for a few frames after the rebuilt history paints. Keep ownership
+          // of the viewport until position and content height stay put for a
+          // sustained window, not merely three frames.
+          const stable = el.scrollHeight === lastHeight
+            && el.scrollHeight > el.clientHeight
+            && Math.abs(before - target) <= 1
+            && Math.abs(el.scrollTop - target) <= 1
+          if (stable) {
+            if (stableSince === null) stableSince = Date.now()
+            if (Date.now() - stableSince >= 400) break
+          } else {
+            stableSince = null
+          }
+          lastHeight = el.scrollHeight
+        }
+      }
+
+      const resyncSessionInPlace = async (sessionId) => {
+        const binding = typeof sessions?.binding === 'function' ? sessions.binding(sessionId) : undefined
+        const session = binding?.session
+        if (!session || typeof session.resync !== 'function') {
+          console.warn('Session delete: in-place resync is not available in this host')
+          return null
         }
         let lastError
         for (let attempt = 0; attempt < 20; attempt += 1) {
-          await delay(150 + attempt * 50)
-          try { if (typeof sessions?.refresh === 'function') await sessions.refresh() } catch (error) { lastError = error }
           try {
-            uiWorkspace.openSession(sessionId)
-            try { Promise.resolve(sessions?.refresh?.()).catch(() => {}) } catch { /* background refresh */ }
-            return
+            await session.resync()
+            return session
           } catch (error) {
             lastError = error
+            await delay(150 + attempt * 50)
           }
         }
-        console.warn('Session delete: the session did not reopen in place:', lastError)
+        console.warn('Session delete: in-place resync failed:', lastError)
+        return null
+      }
+
+      // Single-turn deletion rewrites the log. Resync only this Session's
+      // history in place; never refresh the sidebar list or remount the page.
+      const deleteTurn = async (sessionId, turn) => {
+        const savedScroll = captureScroll()
+        await deleteTurnViaHost(sessionId, turn)
+        const stillCurrent = (sessions.list.getSnapshot().byId[sessionId]?.retainedBy.mainView ?? 0) > 0
+          || uiWorkspace?.selection?.getSnapshot?.().sessionId === sessionId
+        if (!stillCurrent) return
+        const session = await resyncSessionInPlace(sessionId)
+        if (session) await restoreScroll(savedScroll, session)
       }
 
       ctx.effect(() => ctx.locale.register(NS, { zh: zhDict, en: enDict }))
