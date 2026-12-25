@@ -709,7 +709,7 @@ function apply(ctx) {
     })
   }
 
-  ctx.inject(['webServer'], (sub) => {
+  ctx.inject(['webServer', 'sessionPersistence', 'sessions', 'agents'], (sub) => {
     registerHttp(sub.webServer, sub)
     registerTurnDeletion(sub)
   })
