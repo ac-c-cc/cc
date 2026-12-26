@@ -51,7 +51,18 @@ function parseInstant(value) {
 }
 
 /** One stored Step: its buckets, its settlement instant, and the route it ran on. */
-function normalizeStep(raw) {
+function normalizeStep(raw, routes) {
+  if (Array.isArray(raw)) {
+    if (raw.length !== 6) return null
+    const tokens = normalizeTokens({ uncachedInput: raw[2], cacheRead: raw[3], cacheWrite: raw[4], output: raw[5] })
+    if (tokens === null) return null
+    const index = raw[1]
+    return {
+      at: typeof raw[0] === 'number' && Number.isFinite(raw[0]) ? raw[0] : null,
+      route: Number.isInteger(index) && index >= 0 && index < routes.length ? routes[index] : null,
+      tokens,
+    }
+  }
   if (typeof raw !== 'object' || raw === null) return null
   const tokens = normalizeTokens(raw.tokens)
   if (tokens === null) return null
@@ -73,7 +84,7 @@ function normalizeRow(raw) {
   const routes = Array.isArray(raw.routes)
     ? raw.routes.filter((route) => typeof route === 'string' && route.length > 0)
     : []
-  const steps = Array.isArray(raw.steps) ? raw.steps.map(normalizeStep).filter((step) => step !== null) : []
+  const steps = Array.isArray(raw.steps) ? raw.steps.map((step) => normalizeStep(step, routes)).filter((step) => step !== null) : []
   const real =
     typeof raw.real === 'object' && raw.real !== null && typeof raw.real.amount === 'number' && Number.isFinite(raw.real.amount) && raw.real.amount >= 0
       ? { amount: raw.real.amount, currency: typeof raw.real.currency === 'string' && raw.real.currency.length > 0 ? raw.real.currency : 'CNY' }

@@ -800,6 +800,25 @@ test('a turn that crosses the off-peak boundary pays each step with its own peri
   assert.deepEqual(definition.wire.view(state).turns[0].cost, { amount: 3, currency: 'CNY' })
 })
 
+test('each stored step keeps only the fields pricing needs', () => {
+  const ctx = fakeContext()
+  apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false, prices: { [route]: period() } })
+  const definition = projectionOf(ctx)
+  const state = fold(definition, [
+    turnStart(1),
+    assistantMessage(1, 1, usage(1_000_000, 500, { cacheReadTokens: 2_000, reasoningTokens: 7 })),
+    turnEnd(1),
+  ])
+
+  const [step] = state.turns[0].steps
+  assert.equal(step.length, 6)
+  assert.deepEqual(step.slice(1), [0, 1_000_000, 2_000, 0, 500])
+  // reasoning stays a Turn-level fact instead of riding along in every Step.
+  assert.equal(state.turns[0].tokens.reasoning, 7)
+  // The projection still prices it (the tuple resolves through the Turn's routes).
+  assert.equal(definition.wire.view(state).turns[0].cost.amount, 1.0025)
+})
+
 test('a multi-route turn is priced once every step has its own known route', () => {
   const ctx = fakeContext()
   apply(ctx, {

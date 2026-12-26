@@ -160,24 +160,60 @@ function sumStepValues(byStep) {
   return { ...totals, reasoning: reasoningKnown ? reasoning : null }
 }
 
-/** The folded Steps of one Turn, in Step order, as priceable records. */
-function stepsOf(byStep) {
+/**
+ * One Step as a pricing tuple: `[at, routeIndex, uncachedInput, cacheRead, cacheWrite, output]`.
+ *
+ * Only the fields pricing needs survive in the state: the settlement instant, the
+ * route (as an index into the Turn's `routes`) and the four buckets. `reasoning`
+ * and the Step `total` stay Turn-level facts, so long Turns do not drag duplicate
+ * fields through every checkpoint.
+ */
+function stepOf(entry, routes) {
+  const tokens = entry?.tokens ?? entry
+  const route = entry?.route ?? null
+  return [
+    entry?.at ?? null,
+    route === null ? -1 : routes.indexOf(route),
+    tokens.uncachedInput,
+    tokens.cacheRead,
+    tokens.cacheWrite,
+    tokens.output,
+  ]
+}
+
+/** The folded Steps of one Turn, in Step order, as pricing tuples. */
+function stepsOf(byStep, routes) {
   return Object.keys(byStep)
     .map(Number)
     .sort((left, right) => left - right)
-    .map((step) => {
-      const entry = byStep[String(step)]
-      return { at: entry?.at ?? null, route: entry?.route ?? null, real: entry?.real ?? null, tokens: entry?.tokens ?? entry }
-    })
+    .map((step) => stepOf(byStep[String(step)], routes))
+}
+
+/** Read one Step (tuple or object form) back into priceable inputs. */
+function stepPricing(step, routes) {
+  if (Array.isArray(step)) {
+    const index = step[1]
+    return {
+      at: typeof step[0] === 'number' ? step[0] : null,
+      routes: typeof index === 'number' && index >= 0 && index < routes.length ? [routes[index]] : [],
+      tokens: { uncachedInput: step[2], cacheRead: step[3], cacheWrite: step[4], output: step[5] },
+    }
+  }
+  const tokens = step?.tokens ?? step
+  const routesOfStep = typeof step?.route === 'string' && step.route.length > 0
+    ? [step.route]
+    : Array.isArray(step?.routes) ? step.routes : []
+  return { at: step?.at ?? null, routes: routesOfStep, tokens }
 }
 
 /** The provider-reported money of one Turn: only when every Step reported the same currency. */
-function realTotalOf(steps) {
-  if (steps.length === 0) return null
+function realTotalOf(byStep) {
+  const entries = Object.values(byStep)
+  if (entries.length === 0) return null
   let amount = 0
   let currency
-  for (const step of steps) {
-    const real = step.real
+  for (const entry of entries) {
+    const real = entry?.real
     if (real === undefined || real === null) return null
     if (currency !== undefined && real.currency !== currency) return null
     currency = real.currency
@@ -417,17 +453,20 @@ function costOfTurn(row, prices) {
   if (typeof row.real === 'object' && row.real !== null && typeof row.real.amount === 'number') {
     return { amount: round6(row.real.amount), currency: row.real.currency, ...(row.real.provider === true ? { provider: true } : {}) }
   }
+  const routes = Array.isArray(row.routes) ? row.routes : []
   const steps = Array.isArray(row.steps) ? row.steps : []
-  if (steps.length === 0) return costOf(row.routes, row.tokens, row.endedAt, prices)
-  if (steps.length === 1) return costOf(stepRoutes(steps[0]), steps[0].tokens, row.endedAt ?? steps[0].at, prices)
+  if (steps.length === 0) return costOf(routes, row.tokens, row.endedAt, prices)
+  const first = stepPricing(steps[0], routes)
+  if (steps.length === 1) return costOf(first.routes, first.tokens, row.endedAt ?? first.at, prices)
 
   let amount = 0
   let currency
   let priceFrom
   for (const step of steps) {
+    const pricing = stepPricing(step, routes)
     // Sum the unrounded Step amounts and round once: a 100-Step Turn must not
     // carry 100 rounding errors into the session total.
-    const cost = costAt(stepRoutes(step), step.tokens, step.at, prices)
+    const cost = costAt(pricing.routes, pricing.tokens, pricing.at, prices)
     if (cost === null) return null
     if (currency !== undefined && cost.currency !== currency) return null
     currency = cost.currency
@@ -435,13 +474,6 @@ function costOfTurn(row, prices) {
     amount += cost.amount
   }
   return { amount: round6(amount), currency, ...(priceFrom === undefined ? {} : { priceFrom }) }
-}
-
-/** The route list of one Step: a single route, or empty when unknown. */
-function stepRoutes(step) {
-  if (typeof step.route === 'string' && step.route.length > 0) return [step.route]
-  if (Array.isArray(step.routes)) return step.routes
-  return []
 }
 
 /** Validate and normalize the plugin configuration; unknown keys are a composition error. */
@@ -533,7 +565,7 @@ function reduceLedger(state, event) {
       const total = tokens.uncachedInput + tokens.cacheRead + tokens.cacheWrite + tokens.output
       if (total === 0) return { ...state, open: null }
       const endedAt = asCount(event.time)
-      const steps = stepsOf(open.byStep)
+      const steps = stepsOf(open.byStep, open.routes)
       const row = {
         turn: open.turn,
         reason: reasonOf(event),
@@ -545,7 +577,7 @@ function reduceLedger(state, event) {
         // Steps are the pricing inputs: a Turn crossing an off-peak window or an
         // adjustment date must pay each side with its own period.
         steps,
-        real: realTotalOf(steps),
+        real: realTotalOf(open.byStep),
       }
       return {
         totals: {
@@ -616,8 +648,24 @@ function parseState(value) {
     if (row.steps !== undefined) {
       if (!Array.isArray(row.steps)) throw new TypeError('usage-ledger: projection state.turns[].steps must be an array')
       for (const step of row.steps) {
+        if (Array.isArray(step)) {
+          // Pricing tuple: [at, routeIndex, uncachedInput, cacheRead, cacheWrite, output].
+          if (step.length !== 6) throw new TypeError('usage-ledger: projection state.turns[].steps[] must carry six pricing fields')
+          if (step[0] !== null && !isCount(step[0])) {
+            throw new TypeError('usage-ledger: projection state.turns[].steps[][0] must be a timestamp or null')
+          }
+          if (!Number.isInteger(step[1]) || step[1] < -1) {
+            throw new TypeError('usage-ledger: projection state.turns[].steps[][1] must be a route index')
+          }
+          for (const index of [2, 3, 4, 5]) {
+            if (!isCount(step[index])) {
+              throw new TypeError(`usage-ledger: projection state.turns[].steps[][${index}] must be a count`)
+            }
+          }
+          continue
+        }
         if (typeof step !== 'object' || step === null) {
-          throw new TypeError('usage-ledger: projection state.turns[].steps[] must be an object')
+          throw new TypeError('usage-ledger: projection state.turns[].steps[] must be an object or a pricing tuple')
         }
         assertBuckets(step.tokens, 'projection state.turns[].steps[].tokens')
         if (step.at !== null && step.at !== undefined && !isCount(step.at)) {
@@ -754,8 +802,8 @@ function createWriter(config, ledgerPath, onAppend) {
     const durationMs =
       state.startedAt === null || endedAt === null || endedAt < state.startedAt ? null : endedAt - state.startedAt
     const routes = state.routes
-    const steps = stepsOf(state.byStep)
-    const real = realTotalOf(steps)
+    const steps = stepsOf(state.byStep, state.routes)
+    const real = realTotalOf(state.byStep)
     const header = session?.header
     const origin = typeof header?.origin === 'string' ? header.origin : null
     const isSubagent = origin === 'subagent'
