@@ -115,6 +115,9 @@ function normalizeRow(raw) {
     ...(steps.length === 0 ? {} : { steps }),
     ...(real === null ? {} : { real }),
     ...(broken ? { broken: true } : {}),
+    // The money recorded when the row was written; the report prefers it over a
+    // fresh calculation so a later price change cannot rewrite settled history.
+    ...(raw.cost === undefined ? {} : { cost: normalizeCost(raw.cost) }),
     durationMs:
       typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) && raw.durationMs >= 0
         ? raw.durationMs
@@ -333,7 +336,15 @@ export function buildLedgerReport(rows, options) {
       group = newGroup(row.session)
       groups.set(row.session, group)
     }
-    const cost = row.broken === true ? null : normalizeCost(priceRow(row))
+    // A row that already carries money keeps it: a later price change must not
+    // rewrite settled history. Rows written before the route had a price stay
+    // `cost: null`, so they can still be filled in by the current table.
+    const cost =
+      row.broken === true
+        ? null
+        : options.repriceHistory === true || typeof row.cost !== 'object' || row.cost === null
+          ? normalizeCost(priceRow(row))
+          : normalizeCost(row.cost)
     addGroupTurn(group, row, cost, voidedKeys.has(ledgerRowKey(row)))
   }
 

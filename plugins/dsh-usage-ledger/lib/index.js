@@ -35,7 +35,7 @@ const LEDGER_KEY = 'usageLedger'
 const MAX_TURNS = 20
 
 /** Bumped when the state shape or fold semantics change; old checkpoints are discarded. */
-const STATE_VERSION = 4
+const STATE_VERSION = 5
 
 /** Currency assumed when a price period does not name one. */
 const DEFAULT_CURRENCY = 'CNY'
@@ -48,10 +48,12 @@ const DEFAULTS = Object.freeze({
   log: true,
   prices: undefined,
   timezone: undefined,
+  // Settled Turns keep the money they cost; this flag is the explicit opt-out.
+  repriceHistory: false,
 })
 
 /** Accepted configuration keys, so a typo fails loudly instead of silently. */
-const CONFIG_KEYS = new Set(['path', 'includeSubagents', 'includeZeroTurns', 'log', 'prices', 'timezone'])
+const CONFIG_KEYS = new Set(['path', 'includeSubagents', 'includeZeroTurns', 'log', 'prices', 'timezone', 'repriceHistory'])
 
 /** Optional per-period keys, all expressed per 1,000,000 tokens. */
 const PRICE_KEYS = new Set(['from', 'until', 'input', 'cacheRead', 'cacheWrite', 'output', 'currency', 'daily', 'excludeDates'])
@@ -602,7 +604,7 @@ function normalizeConfig(raw) {
   if (typeof merged.path !== 'string' || merged.path.length === 0) {
     throw new TypeError('usage-ledger: config.path must be a non-empty string')
   }
-  for (const key of ['includeSubagents', 'includeZeroTurns', 'log']) {
+  for (const key of ['includeSubagents', 'includeZeroTurns', 'log', 'repriceHistory']) {
     if (typeof merged[key] !== 'boolean') throw new TypeError(`usage-ledger: config.${key} must be a boolean`)
   }
   const zone = merged.timezone
@@ -637,7 +639,7 @@ function initState() {
 }
 
 /** Fold one durable event into the ledger state; unchanged state keeps its reference. */
-function reduceLedger(state, event) {
+function reduceLedger(state, event, prices) {
   const data = event.data
   switch (event.type) {
     case 'turn/start': {
@@ -706,6 +708,9 @@ function reduceLedger(state, event) {
         steps,
         real: realTotalOf(open.byStep),
       }
+      // Freeze the money now: a later price change must not rewrite what a settled
+      // Turn already cost. `repriceHistory` is the explicit escape hatch.
+      row.cost = costOfTurn(row, prices)
       return {
         totals: {
           uncachedInput: state.totals.uncachedInput + tokens.uncachedInput,
@@ -808,6 +813,11 @@ function parseState(value) {
         throw new TypeError('usage-ledger: projection state.turns[].real must carry a numeric amount and a currency')
       }
     }
+    if (row.cost !== undefined && row.cost !== null) {
+      if (typeof row.cost !== 'object' || typeof row.cost.amount !== 'number' || typeof row.cost.currency !== 'string') {
+        throw new TypeError('usage-ledger: projection state.turns[].cost must carry a numeric amount and a currency')
+      }
+    }
   }
   if (open !== null) {
     if (typeof open !== 'object' || !isCount(open.turn)) {
@@ -866,7 +876,7 @@ function ledgerProjection(config) {
     stateVersion: STATE_VERSION,
     stateSchema: { parse: parseState },
     init: () => initState(),
-    apply: (state, event) => reduceLedger(state, event),
+    apply: (state, event) => reduceLedger(state, event, config.prices),
     wire: {
       viewSchema: { parse: parseView },
       view: (state) => {
@@ -879,9 +889,10 @@ function ledgerProjection(config) {
         const costs = new Map()
         let unpriced = 0
         const priced = state.turns.map((row) => {
-          // Step-level pricing: a Turn crossing an off-peak window or a price change
-          // pays each side with the period that was in force for that Step.
-          const cost = costOfTurn(row, config.prices)
+          // Settled Turns carry the money they cost when they settled; repricing only
+          // happens for rows that had no price yet, or when `repriceHistory` is on.
+          const frozen = typeof row.cost === 'object' && row.cost !== null
+          const cost = config.repriceHistory || !frozen ? costOfTurn(row, config.prices) : row.cost
           if (cost === null) unpriced += 1
           else costs.set(cost.currency, (costs.get(cost.currency) ?? 0) + cost.amount)
           // Steps and the raw provider figure stay in the Host: the client renders
@@ -1628,6 +1639,7 @@ function createLedgerRoute(ctx, config, ledgerCache, titles, titleWarmer, voided
           sessionInfo,
           skippedRows: ledger.skippedRows,
           priceRow: (row) => costOfTurn(row, config.prices),
+          repriceHistory: config.repriceHistory,
           voidedKeys: new Set(voided.keys()),
           now: Date.now(),
         })

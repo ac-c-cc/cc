@@ -391,7 +391,7 @@ test('the client-visible projection carries per-turn rows and running totals', (
     const definition = projectionOf(ctx)
     assert.equal(definition.key, 'usageLedger')
     // v4 keeps every row's Steps so a Turn can be priced across a price boundary.
-    assert.equal(definition.stateVersion, 4)
+    assert.equal(definition.stateVersion, 5)
 
     const state = fold(definition, [
       turnStart(1),
@@ -653,17 +653,27 @@ test('the session total prices every turn, not only the rows shipped to the clie
   assert.equal(view.unpriced, 0)
 })
 
-test('a price change reprices the turns that are no longer in the detail rows', () => {
-  const costsWith = (input) => {
-    const ctx = fakeContext()
-    apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false, prices: { [route]: period({ input, output: input }) } })
-    const definition = projectionOf(ctx)
-    return definition.wire.view(manyTurns(definition)).costs
-  }
+test('a price change only affects turns settled afterwards', () => {
+  const ctx = fakeContext()
+  apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false, prices: { [route]: period({ input: 1, output: 1 }) } })
+  const definition = projectionOf(ctx)
+  const settled = manyTurns(definition)
+  assert.deepEqual(definition.wire.view(settled).costs, [{ currency: 'CNY', amount: 25 }])
 
-  assert.deepEqual(costsWith(1), [{ currency: 'CNY', amount: 25 }])
-  // Doubling the per-million input price doubles the whole session, trimmed rows included.
-  assert.deepEqual(costsWith(2), [{ currency: 'CNY', amount: 50 }])
+  // Doubling the price must not rewrite what the 25 settled turns already cost.
+  const repriced = fakeContext()
+  apply(repriced, { path: join(tmpdir(), 'unused.jsonl'), log: false, prices: { [route]: period({ input: 2, output: 2 }) } })
+  assert.deepEqual(projectionOf(repriced).wire.view(settled).costs, [{ currency: 'CNY', amount: 25 }])
+
+  // Explicit opt-in still allows a full reprice, e.g. after fixing a wrong table.
+  const optIn = fakeContext()
+  apply(optIn, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    repriceHistory: true,
+    prices: { [route]: period({ input: 2, output: 2 }) },
+  })
+  assert.deepEqual(projectionOf(optIn).wire.view(settled).costs, [{ currency: 'CNY', amount: 50 }])
 })
 
 test('the session total keeps currencies apart instead of adding them together', () => {
@@ -1082,6 +1092,25 @@ test('a turn with an unparseable step stays unpriced instead of undercounting', 
   })
   assert.equal(report.sessions[0].unpriced, 1)
   assert.deepEqual(report.sessions[0].costs, [])
+})
+
+test('the report keeps the money each row was written with', () => {
+  const line = JSON.stringify({
+    session: 'session-1',
+    turn: 1,
+    routes: ['local-proxy/deepseek-v4.1-flash'],
+    tokens: { uncachedInput: 20, cacheRead: 0, cacheWrite: 0, output: 2, total: 22 },
+    at: '2026-12-18T01:00:00.000Z',
+    cost: { amount: 5, currency: 'CNY' },
+  })
+  const { rows } = parseLedgerText(`${line}\n`)
+  const report = buildLedgerReport(rows, {
+    // A price table that would now charge far more must not touch the stored row.
+    priceRow: () => ({ amount: 99, currency: 'CNY' }),
+    activeSessionIds: new Set(['session-1']),
+    sessionInfo: new Map(),
+  })
+  assert.deepEqual(report.sessions[0].costs, [{ currency: 'CNY', amount: 5 }])
 })
 
 test('a rewrite that keeps the event count still triggers reconciliation', async () => {
