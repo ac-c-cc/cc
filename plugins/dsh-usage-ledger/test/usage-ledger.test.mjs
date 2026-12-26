@@ -890,6 +890,27 @@ test('the session reasoning total stays null once any turn omits it', () => {
   assert.equal(unknown.totals.reasoning, null)
 })
 
+test('the ledger file keeps steps readable while the state keeps them compact', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  try {
+    const ctx = fakeContext()
+    apply(ctx, { path: ledger, log: false })
+    const session = fakeSession()
+    emit(ctx, session, turnStart(1))
+    emit(ctx, session, assistantMessage(1, 1, usage(100, 10, { cacheReadTokens: 900 })))
+    emit(ctx, session, turnEnd(1))
+
+    const [record] = readLedger(ledger)
+    assert.equal(record.steps.length, 1)
+    // jq-friendly: route by name, buckets by key.
+    assert.equal(record.steps[0].route, 'local-proxy/deepseek-v4.1-flash')
+    assert.deepEqual(record.steps[0].tokens, { uncachedInput: 100, cacheRead: 900, cacheWrite: 0, output: 10 })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('a rewrite that keeps the event count still triggers reconciliation', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
   const endedAt = Date.parse('2026-12-18T01:00:00.000Z')

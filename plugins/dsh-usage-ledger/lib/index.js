@@ -189,6 +189,16 @@ function stepsOf(byStep, routes) {
     .map((step) => stepOf(byStep[String(step)], routes))
 }
 
+/** The readable file form of one pricing tuple: route by name, buckets by key. */
+function stepRecord(tuple, routes) {
+  const index = tuple[1]
+  return {
+    at: tuple[0],
+    route: typeof index === 'number' && index >= 0 && index < routes.length ? routes[index] : null,
+    tokens: { uncachedInput: tuple[2], cacheRead: tuple[3], cacheWrite: tuple[4], output: tuple[5] },
+  }
+}
+
 /** Read one Step (tuple or object form) back into priceable inputs. */
 function stepPricing(step, routes) {
   if (Array.isArray(step)) {
@@ -802,7 +812,9 @@ function createWriter(config, ledgerPath, onAppend) {
     const durationMs =
       state.startedAt === null || endedAt === null || endedAt < state.startedAt ? null : endedAt - state.startedAt
     const routes = state.routes
-    const steps = stepsOf(state.byStep, state.routes)
+    // The file keeps the readable Step form (`route` by name, buckets by key) so
+    // `jq '.steps[].tokens.cacheRead'` works; only the in-memory state is compact.
+    const steps = stepsOf(state.byStep, routes).map((tuple) => stepRecord(tuple, routes))
     const real = realTotalOf(state.byStep)
     const header = session?.header
     const origin = typeof header?.origin === 'string' ? header.origin : null
