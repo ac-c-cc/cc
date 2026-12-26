@@ -1124,6 +1124,26 @@ test('a rewrite that keeps the event count still triggers reconciliation', async
   }
 })
 
+test('the official price page parses into the flash peak and off-peak numbers', async () => {
+  const { parseOfficialPrices } = await import('../lib/official-prices.js')
+  const markdown = [
+    '| 价格(2) | 百万tokens输入 / （缓存命中） | 空闲时段 | 0.02元 | 0.15元 |',
+    '| 价格(2) | 百万tokens输入 / （缓存命中） | 高峰时段 | 0.04元 | 0.30元 |',
+    '| 价格(2) | 百万tokens输入 / （缓存未命中） | 空闲时段 | 1元 | 4.5元 |',
+    '| 价格(2) | 百万tokens输入 / （缓存未命中） | 高峰时段 | 2元 | 9.0元 |',
+    '| 价格(2) | 百万tokens输出 | 空闲时段 | 4元 | 13.5元 |',
+    '| 价格(2) | 百万tokens输出 | 高峰时段 | 8元 | 27.0元 |',
+    '',
+    '(2) 空闲时段价格为高峰时段价格的一半。北京时间周一至周五 9:00 - 12:00 为高峰时段。',
+  ].join('\n')
+
+  const parsed = parseOfficialPrices(markdown)
+  assert.equal(parsed.complete, true)
+  assert.deepEqual(parsed.prices.offPeak, { cacheRead: 0.02, input: 1, output: 4 })
+  assert.deepEqual(parsed.prices.peak, { cacheRead: 0.04, input: 2, output: 8 })
+  assert.match(parsed.window, /周一至周五/u)
+})
+
 test('malformed price tables fail loudly instead of guessing', () => {
   assert.throws(() => apply(fakeContext(), { prices: ['x'] }), /must be an object keyed/)
   assert.throws(() => apply(fakeContext(), { prices: { [route]: [] } }), /at least one price period/)
