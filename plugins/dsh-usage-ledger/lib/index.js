@@ -35,7 +35,7 @@ const LEDGER_KEY = 'usageLedger'
 const MAX_TURNS = 20
 
 /** Bumped when the state shape or fold semantics change; old checkpoints are discarded. */
-const STATE_VERSION = 3
+const STATE_VERSION = 4
 
 /** Currency assumed when a price period does not name one. */
 const DEFAULT_CURRENCY = 'CNY'
@@ -53,7 +53,7 @@ const DEFAULTS = Object.freeze({
 const CONFIG_KEYS = new Set(['path', 'includeSubagents', 'includeZeroTurns', 'log', 'prices'])
 
 /** Optional per-period keys, all expressed per 1,000,000 tokens. */
-const PRICE_KEYS = new Set(['from', 'until', 'input', 'cacheRead', 'cacheWrite', 'output', 'currency'])
+const PRICE_KEYS = new Set(['from', 'until', 'input', 'cacheRead', 'cacheWrite', 'output', 'currency', 'daily'])
 
 /** Whether a value is a safe non-negative integer token count. */
 function isCount(value) {
@@ -145,7 +145,7 @@ function bucketFrom(usage) {
 
 /** Sum one Turn's Step buckets; reasoning stays null unless every Step reported it. */
 function sumStepValues(byStep) {
-  const steps = Object.values(byStep)
+  const steps = Object.values(byStep).map((entry) => entry?.tokens ?? entry)
   const totals = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0 }
   let reasoning = 0
   let reasoningKnown = steps.length > 0
@@ -158,6 +158,32 @@ function sumStepValues(byStep) {
     else reasoning += bucket.reasoning
   }
   return { ...totals, reasoning: reasoningKnown ? reasoning : null }
+}
+
+/** The folded Steps of one Turn, in Step order, as priceable records. */
+function stepsOf(byStep) {
+  return Object.keys(byStep)
+    .map(Number)
+    .sort((left, right) => left - right)
+    .map((step) => {
+      const entry = byStep[String(step)]
+      return { at: entry?.at ?? null, route: entry?.route ?? null, real: entry?.real ?? null, tokens: entry?.tokens ?? entry }
+    })
+}
+
+/** The provider-reported money of one Turn: only when every Step reported the same currency. */
+function realTotalOf(steps) {
+  if (steps.length === 0) return null
+  let amount = 0
+  let currency
+  for (const step of steps) {
+    const real = step.real
+    if (real === undefined || real === null) return null
+    if (currency !== undefined && real.currency !== currency) return null
+    currency = real.currency
+    amount += real.amount
+  }
+  return { amount: round6(amount), currency, provider: true }
 }
 
 /** Round a money figure to micro-units so the ledger stays readable. */
@@ -200,12 +226,32 @@ function parseInstant(value, where) {
   throw invalid()
 }
 
+/** Parse a `HH:MM` clock mark into minutes after local midnight. */
+function parseClock(value, where) {
+  const match = typeof value === 'string' ? /^(\d{2}):(\d{2})$/u.exec(value) : null
+  if (match !== null) {
+    const hours = Number(match[1])
+    const minutes = Number(match[2])
+    if (hours < 24 && minutes < 60) return hours * 60 + minutes
+  }
+  throw new TypeError(`usage-ledger: ${where} must be a local clock time such as "08:30"`)
+}
+
+/** Whether one instant falls inside a period's daily wall-clock window. */
+function inDailyWindow(daily, at) {
+  const date = new Date(at)
+  const minutes = date.getHours() * 60 + date.getMinutes()
+  return minutes >= daily.from && minutes < daily.until
+}
+
 /**
  * Validate one price period.
  *
  * A period is active for `from <= endedAt < until`; both boundaries accept
  * epoch milliseconds or a date string. Omitting `from` starts at the epoch and
  * omitting `until` runs to the end of time, so one flat entry keeps working.
+ * An optional `daily: { from: "00:30", until: "08:30" }` narrows the period to a
+ * repeating local-time window, which is how off-peak discounts are expressed.
  * @param item - the raw period object.
  * @param where - diagnostic prefix.
  * @returns the normalized period.
@@ -233,7 +279,22 @@ function normalizePeriod(item, where) {
   if (typeof currency !== 'string' || currency.length === 0) {
     throw new TypeError(`usage-ledger: ${where}.currency must be a non-empty string`)
   }
-  return { from, until, input: numbers.input, cacheRead: numbers.cacheRead, cacheWrite: numbers.cacheWrite, output: numbers.output, currency }
+  let daily
+  if (item.daily !== undefined) {
+    if (typeof item.daily !== 'object' || item.daily === null || Array.isArray(item.daily)) {
+      throw new TypeError(`usage-ledger: ${where}.daily must be an object such as { from: "00:30", until: "08:30" }`)
+    }
+    for (const key of Object.keys(item.daily)) {
+      if (key !== 'from' && key !== 'until') throw new TypeError(`usage-ledger: unknown daily key "${key}" in ${where}`)
+    }
+    const windowFrom = parseClock(item.daily.from, `${where}.daily.from`)
+    const windowUntil = parseClock(item.daily.until, `${where}.daily.until`)
+    if (windowUntil <= windowFrom) {
+      throw new TypeError(`usage-ledger: ${where}.daily.until must be later than ${where}.daily.from`)
+    }
+    daily = { from: windowFrom, until: windowUntil }
+  }
+  return { from, until, input: numbers.input, cacheRead: numbers.cacheRead, cacheWrite: numbers.cacheWrite, output: numbers.output, currency, daily }
 }
 
 /**
@@ -263,27 +324,35 @@ function normalizePrices(raw) {
 
 /**
  * The period in force at one instant.
+ *
+ * A period with a `daily` window only wins inside that window; when both a
+ * windowed and an all-day period match, the windowed one is the more specific
+ * answer (a peak/off-peak pair must not depend on list order).
  * @param periods - sorted periods of one route.
- * @param at - epoch milliseconds of the Turn end.
+ * @param at - epoch milliseconds to price.
  * @returns the winning period, or undefined when the instant falls outside the table.
  */
 function periodFor(periods, at) {
   let winner
   for (const period of periods) {
     if (period.from > at || at >= period.until) continue
-    if (winner === undefined || period.from > winner.from) winner = period
+    if (period.daily !== undefined && !inDailyWindow(period.daily, at)) continue
+    if (winner === undefined) winner = period
+    else if (period.daily !== undefined && winner.daily === undefined) winner = period
+    else if (period.daily === undefined && winner.daily !== undefined) continue
+    else if (period.from > winner.from) winner = period
   }
   return winner
 }
 
 /**
- * Cost of one Turn at its own end time, or null when it cannot be proven.
+ * Cost of one settlement at one instant, or null when it cannot be proven.
  *
- * A Turn spanning several routes has no single price; such Turns keep `cost: null`
- * and rely on `routes` for a later, price-table-aware audit.
- * @param routes - routes the Turn actually used.
- * @param tokens - the Turn's summed buckets, `total` included.
- * @param at - epoch milliseconds when the Turn ended, or null.
+ * A settlement spanning several routes has no single price; such rows keep
+ * `cost: null` and rely on `routes` for a later, price-table-aware audit.
+ * @param routes - routes the settlement actually used.
+ * @param tokens - the summed buckets, `total` included.
+ * @param at - epoch milliseconds to price, or null.
  * @param prices - normalized price table.
  * @returns `{ amount, currency, priceFrom? }`, or null.
  */
@@ -305,6 +374,69 @@ function costOf(routes, tokens, at, prices) {
     currency: period.currency,
     ...(period.from > 0 ? { priceFrom: new Date(period.from).toISOString() } : {}),
   }
+}
+
+/**
+ * Money the provider itself reported for one settlement, when it reports any.
+ *
+ * The real bill beats every estimate, so it is preferred wherever present: a
+ * `usage.cost` number, a `usage.costAmount` number, or `usage.cost` as
+ * `{ amount, currency }`. Everything else keeps falling back to the price table,
+ * which is what covers voucher-redeemed and failed-to-report Turns.
+ * @param usage - the provider usage record.
+ * @returns `{ amount, currency }`, or undefined when the provider reported none.
+ */
+function realCostOf(usage) {
+  if (typeof usage !== 'object' || usage === null) return undefined
+  const raw = usage.cost ?? usage.costAmount
+  const fallback = typeof usage.currency === 'string' && usage.currency.length > 0 ? usage.currency : DEFAULT_CURRENCY
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return { amount: round6(raw), currency: fallback }
+  if (typeof raw === 'object' && raw !== null && typeof raw.amount === 'number' && Number.isFinite(raw.amount) && raw.amount >= 0) {
+    const currency = typeof raw.currency === 'string' && raw.currency.length > 0 ? raw.currency : fallback
+    return { amount: round6(raw.amount), currency }
+  }
+  return undefined
+}
+
+/**
+ * Price one Turn from its Steps.
+ *
+ * A Turn that crosses a price boundary (a daily off-peak window, an adjustment
+ * date) is billed Step by Step, so each Step pays the period in force when it
+ * settled. A single-Step Turn keeps the documented Turn-level rule and is priced
+ * at its end time. Turns without Steps (older checkpoints) fall back to the
+ * whole-Turn rule.
+ * @param row - a projection row: `{ routes, tokens, endedAt, steps?, real? }`.
+ * @param prices - normalized price table.
+ * @returns `{ amount, currency, priceFrom? }`, or null.
+ */
+function costOfTurn(row, prices) {
+  if (typeof row.real === 'object' && row.real !== null && typeof row.real.amount === 'number') {
+    return { amount: round6(row.real.amount), currency: row.real.currency, ...(row.real.provider === true ? { provider: true } : {}) }
+  }
+  const steps = Array.isArray(row.steps) ? row.steps : []
+  if (steps.length === 0) return costOf(row.routes, row.tokens, row.endedAt, prices)
+  if (steps.length === 1) return costOf(stepRoutes(steps[0]), steps[0].tokens, row.endedAt ?? steps[0].at, prices)
+
+  let amount = 0
+  let currency
+  let priceFrom
+  for (const step of steps) {
+    const cost = costOf(stepRoutes(step), step.tokens, step.at, prices)
+    if (cost === null) return null
+    if (currency !== undefined && cost.currency !== currency) return null
+    currency = cost.currency
+    if (cost.priceFrom !== undefined && (priceFrom === undefined || cost.priceFrom > priceFrom)) priceFrom = cost.priceFrom
+    amount += cost.amount
+  }
+  return { amount: round6(amount), currency, ...(priceFrom === undefined ? {} : { priceFrom }) }
+}
+
+/** The route list of one Step: a single route, or empty when unknown. */
+function stepRoutes(step) {
+  if (typeof step.route === 'string' && step.route.length > 0) return [step.route]
+  if (Array.isArray(step.routes)) return step.routes
+  return []
 }
 
 /** Validate and normalize the plugin configuration; unknown keys are a composition error. */
@@ -334,7 +466,7 @@ function resolveLedgerPath(input) {
 /** The empty projection state. JSON-serializable: the cache checkpoints it. */
 function initState() {
   return {
-    totals: { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: null, total: 0 },
+    totals: { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, total: 0 },
     turns: [],
     open: null,
   }
@@ -367,15 +499,24 @@ function reduceLedger(state, event) {
       const step = asCount(data?.step)
       if (step === null) return state
       const usage = usageOf(event)
-      let next = state
-      if (usage !== undefined) {
-        next = { ...state, open: { ...open, byStep: { ...open.byStep, [String(step)]: bucketFrom(usage) } } }
+      const route = routeOf(event)
+      const previous = open.byStep[String(step)]
+      const tokens = usage !== undefined ? bucketFrom(usage) : previous?.tokens ?? previous
+      if (tokens === undefined) {
+        // A message without usage still reports the route the Turn ran on.
+        if (route === undefined || open.routes.includes(route)) return state
+        return { ...state, open: { ...open, routes: [...open.routes, route] } }
       }
-      if (event.type === 'assistant/message') {
-        const route = routeOf(event)
-        if (route !== undefined && !next.open.routes.includes(route)) {
-          next = { ...next, open: { ...next.open, routes: [...next.open.routes, route] } }
-        }
+      const entry = {
+        at: asCount(event.time) ?? previous?.at ?? null,
+        route: route ?? previous?.route ?? null,
+        // Real provider money wins over every price-table estimate.
+        real: (usage === undefined ? undefined : realCostOf(usage)) ?? previous?.real ?? null,
+        tokens,
+      }
+      let next = { ...state, open: { ...open, byStep: { ...open.byStep, [String(step)]: entry } } }
+      if (route !== undefined && !next.open.routes.includes(route)) {
+        next = { ...next, open: { ...next.open, routes: [...next.open.routes, route] } }
       }
       return next
     }
@@ -387,6 +528,7 @@ function reduceLedger(state, event) {
       const total = tokens.uncachedInput + tokens.cacheRead + tokens.cacheWrite + tokens.output
       if (total === 0) return { ...state, open: null }
       const endedAt = asCount(event.time)
+      const steps = stepsOf(open.byStep)
       const row = {
         turn: open.turn,
         reason: reasonOf(event),
@@ -395,6 +537,10 @@ function reduceLedger(state, event) {
         endedAt,
         durationMs:
           open.startedAt === null || endedAt === null || endedAt < open.startedAt ? null : endedAt - open.startedAt,
+        // Steps are the pricing inputs: a Turn crossing an off-peak window or an
+        // adjustment date must pay each side with its own period.
+        steps,
+        real: realTotalOf(steps),
       }
       return {
         totals: {
@@ -402,7 +548,10 @@ function reduceLedger(state, event) {
           cacheRead: state.totals.cacheRead + tokens.cacheRead,
           cacheWrite: state.totals.cacheWrite + tokens.cacheWrite,
           output: state.totals.output + tokens.output,
-          reasoning: null,
+          // Unknown reasoning is sticky: one Turn that never reported it makes the
+          // session figure unknown instead of quietly undercounting.
+          reasoning:
+            state.totals.reasoning === null || tokens.reasoning === null ? null : state.totals.reasoning + tokens.reasoning,
           total: state.totals.total + total,
         },
         // Every settled Turn stays in the state: pricing a Turn needs its own
@@ -444,6 +593,9 @@ function parseState(value) {
   for (const key of ['uncachedInput', 'cacheRead', 'cacheWrite', 'output', 'total']) {
     if (!isCount(totals[key])) throw new TypeError(`usage-ledger: projection state.totals.${key} must be a count`)
   }
+  if (totals.reasoning !== undefined && totals.reasoning !== null && !isCount(totals.reasoning)) {
+    throw new TypeError('usage-ledger: projection state.totals.reasoning must be a count or null')
+  }
   if (!Array.isArray(turns)) throw new TypeError('usage-ledger: projection state.turns must be an array')
   for (const row of turns) {
     if (typeof row !== 'object' || row === null || !isCount(row.turn)) {
@@ -456,6 +608,26 @@ function parseState(value) {
     if (row.endedAt !== null && row.endedAt !== undefined && !isCount(row.endedAt)) {
       throw new TypeError('usage-ledger: projection state.turns[].endedAt must be a timestamp or null')
     }
+    if (row.steps !== undefined) {
+      if (!Array.isArray(row.steps)) throw new TypeError('usage-ledger: projection state.turns[].steps must be an array')
+      for (const step of row.steps) {
+        if (typeof step !== 'object' || step === null) {
+          throw new TypeError('usage-ledger: projection state.turns[].steps[] must be an object')
+        }
+        assertBuckets(step.tokens, 'projection state.turns[].steps[].tokens')
+        if (step.at !== null && step.at !== undefined && !isCount(step.at)) {
+          throw new TypeError('usage-ledger: projection state.turns[].steps[].at must be a timestamp or null')
+        }
+        if (step.route !== null && step.route !== undefined && (typeof step.route !== 'string' || step.route.length === 0)) {
+          throw new TypeError('usage-ledger: projection state.turns[].steps[].route must be a route or null')
+        }
+      }
+    }
+    if (row.real !== undefined && row.real !== null) {
+      if (typeof row.real !== 'object' || typeof row.real.amount !== 'number' || typeof row.real.currency !== 'string') {
+        throw new TypeError('usage-ledger: projection state.turns[].real must carry a numeric amount and a currency')
+      }
+    }
   }
   if (open !== null) {
     if (typeof open !== 'object' || !isCount(open.turn)) {
@@ -465,8 +637,8 @@ function parseState(value) {
     if (typeof open.byStep !== 'object' || open.byStep === null || Array.isArray(open.byStep)) {
       throw new TypeError('usage-ledger: projection state.open.byStep must be an object')
     }
-    for (const [step, bucket] of Object.entries(open.byStep)) {
-      assertBuckets(bucket, `projection state.open.byStep["${step}"]`)
+    for (const [step, entry] of Object.entries(open.byStep)) {
+      assertBuckets(entry?.tokens ?? entry, `projection state.open.byStep["${step}"]`)
     }
     if (open.startedAt !== null && !isCount(open.startedAt)) {
       throw new TypeError('usage-ledger: projection state.open.startedAt must be a timestamp or null')
@@ -524,10 +696,15 @@ function ledgerProjection(config) {
         const costs = new Map()
         let unpriced = 0
         const priced = state.turns.map((row) => {
-          const cost = costOf(row.routes, row.tokens, row.endedAt, config.prices)
+          // Step-level pricing: a Turn crossing an off-peak window or a price change
+          // pays each side with the period that was in force for that Step.
+          const cost = costOfTurn(row, config.prices)
           if (cost === null) unpriced += 1
           else costs.set(cost.currency, (costs.get(cost.currency) ?? 0) + cost.amount)
-          return { ...row, cost }
+          // Steps and the raw provider figure stay in the Host: the client renders
+          // the priced row, not the pricing inputs.
+          const { steps, real, ...detail } = row
+          return { ...detail, cost }
         })
         const value = { totals: state.totals, costs: costArray(costs), unpriced, turns: priced.slice(-MAX_TURNS) }
         views.set(state, value)
@@ -572,6 +749,8 @@ function createWriter(config, ledgerPath, onAppend) {
     const durationMs =
       state.startedAt === null || endedAt === null || endedAt < state.startedAt ? null : endedAt - state.startedAt
     const routes = state.routes
+    const steps = stepsOf(state.byStep)
+    const real = realTotalOf(steps)
     const header = session?.header
     const origin = typeof header?.origin === 'string' ? header.origin : null
     const isSubagent = origin === 'subagent'
@@ -595,7 +774,9 @@ function createWriter(config, ledgerPath, onAppend) {
       reason: reasonOf(event),
       routes,
       tokens: { ...tokens, total },
-      cost: costOf(routes, { ...tokens, total }, endedAt, config.prices),
+      steps,
+      ...(real === null ? {} : { real }),
+      cost: costOfTurn({ routes, tokens: { ...tokens, total }, endedAt, steps, real }, config.prices),
       ...(durationMs === null ? {} : { durationMs }),
     }
     if (!writeLine(row)) return
@@ -641,11 +822,19 @@ function createWriter(config, ledgerPath, onAppend) {
         const step = asCount(data?.step)
         if (step === null) return
         const usage = usageOf(event)
-        if (usage !== undefined) state.byStep[String(step)] = bucketFrom(usage)
-        if (event.type === 'assistant/message') {
-          const route = routeOf(event)
-          if (route !== undefined && !state.routes.includes(route)) state.routes.push(route)
+        const route = routeOf(event)
+        const previous = state.byStep[String(step)]
+        if (usage !== undefined) {
+          state.byStep[String(step)] = {
+            at: asCount(event.time) ?? previous?.at ?? null,
+            route: route ?? previous?.route ?? null,
+            real: realCostOf(usage) ?? previous?.real ?? null,
+            tokens: bucketFrom(usage),
+          }
+        } else if (route !== undefined && previous !== undefined) {
+          previous.route = route
         }
+        if (route !== undefined && !state.routes.includes(route)) state.routes.push(route)
         return
       }
       case 'turn/end':
@@ -1201,7 +1390,7 @@ function createLedgerRoute(ctx, config, ledgerCache, titles, titleWarmer, voided
           activeSessionIds,
           sessionInfo,
           skippedRows: ledger.skippedRows,
-          priceRow: (row) => costOf(row.routes, row.tokens, row.endedAt, config.prices),
+          priceRow: (row) => costOfTurn(row, config.prices),
           voidedKeys: new Set(voided.keys()),
           now: Date.now(),
         })

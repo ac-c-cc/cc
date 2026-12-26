@@ -50,6 +50,18 @@ function parseInstant(value) {
   return null
 }
 
+/** One stored Step: its buckets, its settlement instant, and the route it ran on. */
+function normalizeStep(raw) {
+  if (typeof raw !== 'object' || raw === null) return null
+  const tokens = normalizeTokens(raw.tokens)
+  if (tokens === null) return null
+  return {
+    at: parseInstant(raw.at),
+    route: typeof raw.route === 'string' && raw.route.length > 0 ? raw.route : null,
+    tokens,
+  }
+}
+
 /** Validate one parsed JSONL row; malformed rows are skipped, never guessed at. */
 function normalizeRow(raw) {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
@@ -61,6 +73,11 @@ function normalizeRow(raw) {
   const routes = Array.isArray(raw.routes)
     ? raw.routes.filter((route) => typeof route === 'string' && route.length > 0)
     : []
+  const steps = Array.isArray(raw.steps) ? raw.steps.map(normalizeStep).filter((step) => step !== null) : []
+  const real =
+    typeof raw.real === 'object' && raw.real !== null && typeof raw.real.amount === 'number' && Number.isFinite(raw.real.amount) && raw.real.amount >= 0
+      ? { amount: raw.real.amount, currency: typeof raw.real.currency === 'string' && raw.real.currency.length > 0 ? raw.real.currency : 'CNY' }
+      : null
   return {
     session: raw.session,
     cwd: typeof raw.cwd === 'string' ? raw.cwd : null,
@@ -71,6 +88,8 @@ function normalizeRow(raw) {
     tokens,
     endedAt,
     at: typeof raw.at === 'string' ? raw.at : new Date(endedAt).toISOString(),
+    ...(steps.length === 0 ? {} : { steps }),
+    ...(real === null ? {} : { real }),
     durationMs:
       typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) && raw.durationMs >= 0
         ? raw.durationMs

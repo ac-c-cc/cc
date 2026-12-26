@@ -389,8 +389,8 @@ test('the client-visible projection carries per-turn rows and running totals', (
     })
     const definition = projectionOf(ctx)
     assert.equal(definition.key, 'usageLedger')
-    // v3 keeps every row internally so the session total can price all Turns.
-    assert.equal(definition.stateVersion, 3)
+    // v4 keeps every row's Steps so a Turn can be priced across a price boundary.
+    assert.equal(definition.stateVersion, 4)
 
     const state = fold(definition, [
       turnStart(1),
@@ -765,6 +765,110 @@ test('the ledger line records the price period that priced it', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('a turn that crosses the off-peak boundary pays each step with its own period', () => {
+  const ctx = fakeContext()
+  apply(ctx, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    prices: {
+      [route]: [
+        period({ input: 2, output: 8 }),
+        // Off-peak window: 00:30–08:30 local, half price.
+        period({ input: 1, output: 4, daily: { from: '00:30', until: '08:30' } }),
+      ],
+    },
+  })
+  const definition = projectionOf(ctx)
+  // One Turn, two Steps: the first settles at 08:00 (off-peak), the second at 09:00.
+  const stepAt = (turn, step, values, time) => ({
+    type: 'assistant/message',
+    time,
+    data: { turn, step, usage: values, message: { source: { provider: 'local-proxy', model: 'deepseek-v4.1-flash' } } },
+  })
+  const peak = new Date(2026, 11, 20, 9, 0, 0).getTime()
+  const valley = new Date(2026, 11, 20, 8, 0, 0).getTime()
+  const state = fold(definition, [
+    turnStart(1),
+    stepAt(1, 1, usage(1_000_000, 0), valley),
+    stepAt(1, 2, usage(1_000_000, 0), peak),
+    turnEndAt(1, peak),
+  ])
+
+  // 1M off-peak at 1 + 1M peak at 2 = 3, not 4 (whole-turn peak) nor 2 (whole-turn valley).
+  assert.deepEqual(definition.wire.view(state).turns[0].cost, { amount: 3, currency: 'CNY' })
+})
+
+test('a multi-route turn is priced once every step has its own known route', () => {
+  const ctx = fakeContext()
+  apply(ctx, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    prices: {
+      'local-proxy/model-a': period({ input: 1, output: 1 }),
+      'local-proxy/model-b': period({ input: 10, output: 10 }),
+    },
+  })
+  const definition = projectionOf(ctx)
+  const message = (step, model, time) => ({
+    type: 'assistant/message',
+    time,
+    data: {
+      turn: 1,
+      step,
+      usage: usage(1_000_000, 0),
+      message: { source: { provider: 'local-proxy', model } },
+    },
+  })
+  const state = fold(definition, [
+    turnStart(1),
+    message(1, 'model-a', 1000),
+    message(2, 'model-b', 2000),
+    turnEndAt(1, 2500),
+  ])
+
+  const row = definition.wire.view(state).turns[0]
+  assert.equal(row.cost.amount, 11)
+  assert.deepEqual(row.routes, ['local-proxy/model-a', 'local-proxy/model-b'])
+})
+
+test('provider-reported money wins over the price-table estimate', () => {
+  const ctx = fakeContext()
+  apply(ctx, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    prices: { [route]: period({ input: 1_000_000, output: 1 }) },
+  })
+  const definition = projectionOf(ctx)
+  // usage carries the real charge; the estimate would be 1 CNY for 1M input.
+  const state = fold(definition, [
+    turnStart(1),
+    assistantMessage(1, 1, { ...usage(1_000_000, 0), cost: 0.25, currency: 'CNY' }),
+    turnEnd(1),
+  ])
+
+  assert.deepEqual(definition.wire.view(state).turns[0].cost, { amount: 0.25, currency: 'CNY', provider: true })
+  assert.deepEqual(definition.wire.view(state).costs, [{ currency: 'CNY', amount: 0.25 }])
+})
+
+test('the session reasoning total stays null once any turn omits it', () => {
+  const ctx = fakeContext()
+  apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false })
+  const definition = projectionOf(ctx)
+  const known = fold(definition, [
+    turnStart(1),
+    assistantMessage(1, 1, usage(10, 1, { reasoningTokens: 3 })),
+    turnEnd(1),
+  ])
+  assert.equal(known.totals.reasoning, 3)
+
+  const unknown = fold(definition, [
+    turnStart(2),
+    assistantMessage(2, 1, usage(10, 1)),
+    turnEnd(2),
+  ], known)
+  assert.equal(unknown.totals.reasoning, null)
 })
 
 test('malformed price tables fail loudly instead of guessing', () => {
