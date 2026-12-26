@@ -317,44 +317,26 @@ window.__ModuleLoader__.load({
 
     /**
      * One money figure at the ledger's micro-unit precision.
-     * Four decimals keeps 0.0001 CNY visible; trailing zeros are trimmed so a
-     * round amount does not read as noise.
+     * Four decimals keeps 0.0001 CNY visible; a smaller non-zero amount widens to
+     * the ledger's six decimals instead of being rounded into a fake zero.
+     * Trailing zeros are trimmed so a round amount does not read as noise.
      */
     function moneyText(amount) {
       if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0) return '—'
       if (amount === 0) return '0.00'
-      const fixed = amount.toFixed(4)
-      const trimmed = fixed.replace(/0+$/u, '').replace(/\.$/u, '')
-      return trimmed.length > 0 && trimmed !== '0' ? trimmed : fixed
+      const trimmed = (digits) => {
+        const fixed = amount.toFixed(digits)
+        const cut = fixed.replace(/0+$/u, '').replace(/\.$/u, '')
+        return cut.length > 0 && cut !== '0' ? cut : null
+      }
+      // 0.000036 is a real cost: fall through to six decimals rather than show 0.
+      return trimmed(4) ?? trimmed(6) ?? amount.toFixed(6)
     }
 
     /** `{amount, currency}` → "¥0.0035"; null when the Turn is unpriced. */
     function money(cost) {
       if (cost === undefined || cost === null || typeof cost.amount !== 'number') return null
       return `${currencySymbol(cost.currency)}${moneyText(cost.amount)}`
-    }
-
-    /**
-     * Sum the priced Turns of one view.
-     * @returns `{ text, unpriced }`: the money text (or null when nothing is priced)
-     * and how many Turns could not be priced.
-     */
-    function costSummary(turns) {
-      let amount = 0
-      let currency = ''
-      let priced = 0
-      let unpriced = 0
-      for (const row of turns) {
-        const cost = row.cost
-        if (cost === undefined || cost === null || typeof cost.amount !== 'number') {
-          unpriced += 1
-          continue
-        }
-        amount += cost.amount
-        if (priced === 0) currency = cost.currency
-        priced += 1
-      }
-      return { text: priced === 0 ? null : `${currencySymbol(currency)}${moneyText(Math.round(amount * 1e6) / 1e6)}`, unpriced }
     }
 
     /** Bucket line of one Turn, reused by the header and each row. */
@@ -462,19 +444,22 @@ window.__ModuleLoader__.load({
       const tokensTotal = typeof totals?.total === 'number' ? totals.total : fallbackTokens
       if (turns.length === 0 && tokensTotal === undefined) return null
 
-      const summary = costSummary(turns)
-      const moneyLabel = summary.text ?? '—'
+      // Session totals arrive priced per currency from the Host, which prices every
+      // settled Turn; the shipped detail rows are only the newest twenty.
+      const moneyTotal = costsText(ledger?.costs)
+      const moneyLabel = moneyTotal ?? '—'
+      const unpricedTurns = typeof ledger?.unpriced === 'number' ? ledger.unpriced : 0
       const buckets = bucketCells(totals)
       // Unpriced sessions still show their token volume, so the pill stays useful
       // before any price table is configured.
       const label =
-        summary.text === null && tokensTotal !== undefined
+        moneyTotal === null && tokensTotal !== undefined
           ? `费用 ${moneyLabel} · ${compact(tokensTotal)} tok`
           : `费用 ${moneyLabel}`
       const unpricedNote =
-        summary.unpriced === 0
+        unpricedTurns === 0
           ? null
-          : `${summary.unpriced} 轮未计价：该路由没配价目，或这一轮跨了多个模型；在 profile 的 cordis.patch.yml 里按 id 覆盖 config.prices 即可补上，改完重启按新价重算。`
+          : `${unpricedTurns} 轮未计价：该路由没配价目，或这一轮跨了多个模型；在 profile 的 cordis.patch.yml 里按 id 覆盖 config.prices 即可补上，改完重启按新价重算。`
 
       const anchor = rootRef.current
       const anchorRect =

@@ -170,7 +170,7 @@ function addToAccumulator(accumulator, tokens, cost) {
 }
 
 /** Stable currency order in the wire view: common currencies first, then code. */
-function costArray(costs) {
+export function costArray(costs) {
   const order = (currency) => (currency === 'CNY' ? 0 : currency === 'USD' ? 1 : 2)
   return [...costs.entries()]
     .sort((left, right) => order(left[0]) - order(right[0]) || left[0].localeCompare(right[0]))

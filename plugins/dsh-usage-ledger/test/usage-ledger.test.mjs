@@ -5,11 +5,11 @@
  * Run with: node --test test/
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { apply, name } from '../lib/index.js'
+import { apply, createLedgerCache, name } from '../lib/index.js'
 
 /** Build a fake cordis context that records the session/event handler and the projection. */
 function fakeContext() {
@@ -389,7 +389,8 @@ test('the client-visible projection carries per-turn rows and running totals', (
     })
     const definition = projectionOf(ctx)
     assert.equal(definition.key, 'usageLedger')
-    assert.equal(definition.stateVersion, 2)
+    // v3 keeps every row internally so the session total can price all Turns.
+    assert.equal(definition.stateVersion, 3)
 
     const state = fold(definition, [
       turnStart(1),
@@ -414,6 +415,9 @@ test('the client-visible projection carries per-turn rows and running totals', (
     // 30 input * 1 + 3 output * 2 per million = 0.000036
     assert.deepEqual(second.cost, { amount: 0.000036, currency: 'CNY' })
     assert.equal(view.totals.total, 3_500_033)
+    // The session total is the sum of the per-currency rows, rounded once.
+    assert.deepEqual(view.costs, [{ currency: 'CNY', amount: 2.200036 }])
+    assert.equal(view.unpriced, 0)
 
     // A view is cached per state, so an unchanged fold never republishes.
     assert.equal(definition.wire.view(state), view)
@@ -468,6 +472,91 @@ test('the projection rejects corrupt cached state and a corrupt view', () => {
   assert.throws(() => definition.wire.viewSchema.parse({ totals: {}, turns: [] }), /view\.totals\.total/)
 })
 
+test('a cached state that cannot be priced is discarded instead of throwing later', () => {
+  const ctx = fakeContext()
+  apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false })
+  const definition = projectionOf(ctx)
+  const totals = { uncachedInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 }
+  const tokens = { uncachedInput: 1, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: null, total: 1 }
+  const row = (overrides = {}) => ({
+    turn: 1,
+    reason: 'completed',
+    routes: ['local-proxy/deepseek-v4.1-flash'],
+    tokens,
+    endedAt: 1,
+    durationMs: 1,
+    ...overrides,
+  })
+
+  // A row without routes used to survive the parse and then throw inside wire.view.
+  assert.throws(
+    () => definition.stateSchema.parse({ totals, turns: [{ turn: 1, tokens, endedAt: 1 }], open: null }),
+    /turns\[\]\.routes/,
+  )
+  assert.throws(
+    () => definition.stateSchema.parse({ totals, turns: [row({ tokens: { uncachedInput: 1, total: 1 } })], open: null }),
+    /turns\[\]\.tokens\.cacheRead/,
+  )
+  assert.throws(
+    () => definition.stateSchema.parse({ totals, turns: [row({ routes: 'local-proxy/x' })], open: null }),
+    /routes must be an array/,
+  )
+  assert.throws(
+    () =>
+      definition.stateSchema.parse({
+        totals,
+        turns: [],
+        open: { turn: 1, startedAt: 1, routes: [], byStep: { 1: { uncachedInput: 1 } } },
+      }),
+    /open\.byStep/,
+  )
+  // A well-formed checkpoint still parses.
+  assert.equal(definition.stateSchema.parse({ totals, turns: [row()], open: null }).turns.length, 1)
+})
+
+test('the ledger cache parses only appended bytes and resets on a shorter file', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  const line = (turn, at = '2026-12-18T01:00:00.000Z') =>
+    JSON.stringify({
+      at,
+      session: 'session-1',
+      turn,
+      routes: ['local-proxy/deepseek-v4.1-flash'],
+      tokens: { uncachedInput: 1, cacheRead: 0, cacheWrite: 0, output: 0, total: 1 },
+    }) + '\n'
+  try {
+    writeFileSync(ledger, line(1))
+    const cache = createLedgerCache(ledger)
+    const first = cache.read()
+    assert.equal(first.rows.length, 1)
+    assert.equal(first.rows[0].turn, 1)
+    // An unchanged file returns the very same snapshot: no re-read, no re-parse.
+    assert.equal(cache.read(), first)
+
+    appendFileSync(ledger, line(2, '2026-12-18T02:00:00.000Z'))
+    const second = cache.read()
+    assert.equal(second.rows.length, 2)
+    assert.equal(second.rows[1].turn, 2)
+
+    // A torn trailing line waits for its newline instead of being parsed or dropped.
+    appendFileSync(ledger, '{"at":"2026-12-18T03:00:00.000Z","session":"session-1","tur')
+    assert.equal(cache.read().rows.length, 2)
+    appendFileSync(ledger, 'n":3,"routes":[],"tokens":{"uncachedInput":1,"cacheRead":0,"cacheWrite":0,"output":0,"total":1}}\n')
+    const third = cache.read()
+    assert.equal(third.rows.length, 3)
+    assert.equal(third.rows[2].turn, 3)
+
+    // A rewritten, shorter file restarts the snapshot rather than serving stale rows.
+    writeFileSync(ledger, line(9, '2026-12-19T01:00:00.000Z'))
+    const restarted = cache.read()
+    assert.equal(restarted.rows.length, 1)
+    assert.equal(restarted.rows[0].turn, 9)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('the projection keeps only the newest rows while totals accumulate', () => {
   const ctx = fakeContext()
   apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false })
@@ -481,10 +570,15 @@ test('the projection keeps only the newest rows while totals accumulate', () => 
   assert.equal(view.turns[0].turn, 6)
   assert.equal(view.turns.at(-1).turn, 25)
   assert.equal(view.totals.total, 25 * 11)
+  // No price table: the trimmed-away Turns are counted as unpriced, not dropped.
+  assert.deepEqual(view.costs, [])
+  assert.equal(view.unpriced, 25)
 })
 
 const route = 'local-proxy/deepseek-v4.1-flash'
 const period = (overrides = {}) => ({ input: 1, cacheRead: 1, cacheWrite: 1, output: 1, currency: 'CNY', ...overrides })
+/** The ISO stamp of a local calendar date: what a bare `YYYY-MM-DD` boundary resolves to. */
+const localDate = (year, month, day) => new Date(year, month - 1, day).toISOString()
 
 test('each turn is priced by the period in force when that turn ended', () => {
   const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
@@ -513,8 +607,10 @@ test('each turn is priced by the period in force when that turn ended', () => {
     ])
 
     const [first, second] = definition.wire.view(state).turns
-    assert.deepEqual(first.cost, { amount: 2, currency: 'CNY', priceFrom: '2026-01-01T00:00:00.000Z' })
-    assert.deepEqual(second.cost, { amount: 20, currency: 'CNY', priceFrom: '2026-10-01T00:00:00.000Z' })
+    // A bare calendar date in the price table means local midnight, so the audit
+    // stamp is that local instant expressed in UTC.
+    assert.deepEqual(first.cost, { amount: 2, currency: 'CNY', priceFrom: localDate(2026, 1, 1) })
+    assert.deepEqual(second.cost, { amount: 20, currency: 'CNY', priceFrom: localDate(2026, 10, 1) })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -532,6 +628,68 @@ test('a price change reprices the same history because money lives in the view',
   assert.equal(viewWith(1, 1).turns[0].cost.amount, 2)
   // The same event log, a different price table: the row is repriced, not frozen.
   assert.equal(viewWith(4, 4).turns[0].cost.amount, 8)
+})
+
+/** 25 priced Turns whose detail rows are trimmed to the newest 20. */
+function manyTurns(definition, turns = 25) {
+  const events = []
+  for (let turn = 1; turn <= turns; turn += 1) {
+    events.push(turnStart(turn), assistantMessage(turn, 1, usage(1_000_000, 0)), turnEnd(turn))
+  }
+  return fold(definition, events)
+}
+
+test('the session total prices every turn, not only the rows shipped to the client', () => {
+  const ctx = fakeContext()
+  apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false, prices: { [route]: period({ input: 1, output: 1 }) } })
+  const definition = projectionOf(ctx)
+
+  const view = definition.wire.view(manyTurns(definition))
+  assert.equal(view.turns.length, 20)
+  assert.equal(view.turns[0].turn, 6)
+  // 1 CNY per Turn × 25 Turns: the five trimmed Turns still cost money.
+  assert.deepEqual(view.costs, [{ currency: 'CNY', amount: 25 }])
+  assert.equal(view.unpriced, 0)
+})
+
+test('a price change reprices the turns that are no longer in the detail rows', () => {
+  const costsWith = (input) => {
+    const ctx = fakeContext()
+    apply(ctx, { path: join(tmpdir(), 'unused.jsonl'), log: false, prices: { [route]: period({ input, output: input }) } })
+    const definition = projectionOf(ctx)
+    return definition.wire.view(manyTurns(definition)).costs
+  }
+
+  assert.deepEqual(costsWith(1), [{ currency: 'CNY', amount: 25 }])
+  // Doubling the per-million input price doubles the whole session, trimmed rows included.
+  assert.deepEqual(costsWith(2), [{ currency: 'CNY', amount: 50 }])
+})
+
+test('the session total keeps currencies apart instead of adding them together', () => {
+  const ctx = fakeContext()
+  apply(ctx, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    prices: {
+      'local-proxy/cny-model': period({ input: 1, output: 1, currency: 'CNY' }),
+      'local-proxy/usd-model': period({ input: 1, output: 1, currency: 'USD' }),
+    },
+  })
+  const definition = projectionOf(ctx)
+  const state = fold(definition, [
+    turnStart(1),
+    assistantMessage(1, 1, usage(1_000_000, 0), { provider: 'local-proxy', model: 'cny-model' }),
+    turnEnd(1),
+    turnStart(2),
+    assistantMessage(2, 1, usage(1_000_000, 0), { provider: 'local-proxy', model: 'usd-model' }),
+    turnEnd(2),
+  ])
+
+  // Adding them would read "¥2"; the ledger keeps one entry per currency.
+  assert.deepEqual(definition.wire.view(state).costs, [
+    { currency: 'CNY', amount: 1 },
+    { currency: 'USD', amount: 1 },
+  ])
 })
 
 test('a turn that ended before the first period stays unpriced', () => {
@@ -559,9 +717,31 @@ test('an until boundary closes a period', () => {
   })
   const definition = projectionOf(ctx)
   const at = (instant) =>
-    fold(definition, [turnStart(1), assistantMessage(1, 1, usage(1_000_000, 0)), turnEndAt(1, Date.parse(instant))])
-  assert.equal(definition.wire.view(at('2026-06-30T00:00:00.000Z')).turns[0].cost.amount, 5)
-  assert.equal(definition.wire.view(at('2026-07-01T00:00:00.000Z')).turns[0].cost, null)
+    fold(definition, [turnStart(1), assistantMessage(1, 1, usage(1_000_000, 0)), turnEndAt(1, instant)])
+  // Local instants keep this independent of the machine's timezone.
+  assert.equal(definition.wire.view(at(new Date(2026, 5, 30, 12).getTime())).turns[0].cost.amount, 5)
+  assert.equal(definition.wire.view(at(new Date(2026, 6, 1, 0, 0, 0).getTime())).turns[0].cost, null)
+})
+
+test('a bare calendar date boundary means local midnight, not UTC midnight', () => {
+  const ctx = fakeContext()
+  apply(ctx, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    prices: { [route]: [period({ from: '2026-01-01' })] },
+  })
+  const definition = projectionOf(ctx)
+  const at = (instant) =>
+    fold(definition, [turnStart(1), assistantMessage(1, 1, usage(1_000_000, 0)), turnEndAt(1, instant)])
+
+  const oneSecondBefore = new Date(2025, 11, 31, 23, 59, 59).getTime()
+  const exact = new Date(2026, 0, 1, 0, 0, 0).getTime()
+  assert.equal(definition.wire.view(at(oneSecondBefore)).turns[0].cost, null)
+  assert.equal(definition.wire.view(at(exact)).turns[0].cost.amount, 1)
+})
+
+test('an impossible calendar date is rejected instead of rolling over', () => {
+  assert.throws(() => apply(fakeContext(), { prices: { [route]: [{ from: '2026-02-30', ...period() }] } }), /date string/)
 })
 
 test('the ledger line records the price period that priced it', () => {
@@ -581,7 +761,7 @@ test('the ledger line records the price period that priced it', () => {
 
     const [record] = readLedger(ledger)
     // 1M input * 2 + 0.5M output * 2 per million = 2 + 1
-    assert.deepEqual(record.cost, { amount: 3, currency: 'USD', priceFrom: '2026-01-01T00:00:00.000Z' })
+    assert.deepEqual(record.cost, { amount: 3, currency: 'USD', priceFrom: localDate(2026, 1, 1) })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

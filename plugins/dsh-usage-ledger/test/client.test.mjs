@@ -135,6 +135,8 @@ test('the pill leads with money and keeps tokens as the row detail', async () =>
   const [registration] = activate(module)
   const ledger = {
     totals: { uncachedInput: 4000, cacheRead: 30000, cacheWrite: 0, output: 500, reasoning: null, total: 34500 },
+    costs: [{ currency: 'CNY', amount: 0.00347 }],
+    unpriced: 1,
     turns: [
       turnRow({ turn: 1, cost: null }),
       turnRow({ turn: 2, cost: { amount: 0.00347, currency: 'CNY', priceFrom: '2026-10-01T00:00:00.000Z' } }),
@@ -158,6 +160,47 @@ test('the pill leads with money and keeps tokens as the row detail', async () =>
   assert.match(rendered, /1 轮未计价/)
   // Newest row comes first, so the reader sees the turn they just finished.
   assert.ok(rendered.indexOf('第 2 轮') < rendered.indexOf('第 1 轮'))
+})
+
+test('the pill keeps currencies apart instead of adding them together', async () => {
+  const { module } = await loadClientHalf()
+  const [registration] = activate(module)
+  const ledger = {
+    totals: { uncachedInput: 1000, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: null, total: 1000 },
+    costs: [{ currency: 'CNY', amount: 1 }, { currency: 'USD', amount: 2 }],
+    unpriced: 0,
+    turns: [turnRow({ turn: 1, cost: { amount: 1, currency: 'CNY' } })],
+  }
+
+  hookState.openPanel = true
+  const tree = registration.component({ useProjection: (key) => (key === 'usageLedger' ? ledger : undefined) })
+  hookState.openPanel = false
+  const rendered = JSON.stringify(tree)
+
+  assert.match(rendered, /费用 ¥1 \+ \$2/)
+  // 1 CNY + 2 USD must never collapse into one fabricated figure.
+  assert.doesNotMatch(rendered, /¥3(?!\.)/)
+})
+
+test('a real sub-micro cost is shown rather than rounded into a fake zero', async () => {
+  const { module } = await loadClientHalf()
+  const [registration] = activate(module)
+  const ledger = {
+    totals: { uncachedInput: 30, cacheRead: 0, cacheWrite: 0, output: 3, reasoning: null, total: 33 },
+    costs: [{ currency: 'CNY', amount: 0.000036 }],
+    unpriced: 0,
+    turns: [turnRow({ turn: 1, cost: { amount: 0.000036, currency: 'CNY' } })],
+  }
+
+  hookState.openPanel = true
+  const tree = registration.component({ useProjection: (key) => (key === 'usageLedger' ? ledger : undefined) })
+  hookState.openPanel = false
+  const rendered = JSON.stringify(tree)
+
+  // The ledger keeps six decimals, so 0.000036 is never printed as 0.0000.
+  assert.match(rendered, /费用 ¥0\.000036/)
+  assert.match(rendered, /第 1 轮 · ¥0\.000036/)
+  assert.doesNotMatch(rendered, /0\.0000(?!\d)/)
 })
 
 test('an unpriced session shows a dash and never claims a cost', async () => {

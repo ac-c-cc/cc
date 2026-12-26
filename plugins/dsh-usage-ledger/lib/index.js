@@ -17,10 +17,10 @@
  * @module dsh-usage-ledger
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
-import { buildLedgerReport, ledgerRowKey, parseLedgerText, reconcileVoidedRows } from './report.js'
+import { buildLedgerReport, costArray, ledgerRowKey, parseLedgerText, reconcileVoidedRows } from './report.js'
 
 /** Cordis plugin name. */
 export const name = 'usage-ledger'
@@ -31,11 +31,11 @@ export const inject = ['sessionProjections']
 /** Client-visible projection key. The client half reads exactly this key. */
 const LEDGER_KEY = 'usageLedger'
 
-/** How many finished Turns the projection keeps. */
+/** How many finished Turns the view ships as detail rows; the session total prices all of them. */
 const MAX_TURNS = 20
 
 /** Bumped when the state shape or fold semantics change; old checkpoints are discarded. */
-const STATE_VERSION = 2
+const STATE_VERSION = 3
 
 /** Currency assumed when a price period does not name one. */
 const DEFAULT_CURRENCY = 'CNY'
@@ -165,19 +165,39 @@ function round6(value) {
   return Math.round(value * 1e6) / 1e6
 }
 
+/** A bare calendar date (`2026-10-01`), resolved in the operator's timezone. */
+const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/u
+
 /**
  * Resolve one instant from a price period boundary.
+ *
+ * A bare `YYYY-MM-DD` means midnight *local* time — the operator writes a date,
+ * not a UTC instant, so a period starting `2026-10-01` begins when that day
+ * begins where they are. Anything else goes through `Date.parse`.
  * @param value - epoch milliseconds or any `Date.parse`-able string.
  * @param where - diagnostic prefix.
  * @returns epoch milliseconds.
  */
 function parseInstant(value, where) {
+  const invalid = () =>
+    new TypeError(`usage-ledger: ${where} must be epoch milliseconds or a date string such as "2026-11-01"`)
   if (typeof value === 'number' && Number.isFinite(value)) return value
   if (typeof value === 'string' && value.length > 0) {
+    const date = DATE_ONLY.exec(value)
+    if (date !== null) {
+      const year = Number(date[1])
+      const month = Number(date[2]) - 1
+      const day = Number(date[3])
+      const at = new Date(year, month, day)
+      // `Date.parse('2026-02-30')` silently rolls over to March; a typo must not
+      // become a price boundary, so the round-trip is checked instead.
+      if (at.getFullYear() !== year || at.getMonth() !== month || at.getDate() !== day) throw invalid()
+      return at.getTime()
+    }
     const parsed = Date.parse(value)
     if (Number.isFinite(parsed)) return parsed
   }
-  throw new TypeError(`usage-ledger: ${where} must be epoch milliseconds or a date string such as "2026-11-01"`)
+  throw invalid()
 }
 
 /**
@@ -385,12 +405,34 @@ function reduceLedger(state, event) {
           reasoning: null,
           total: state.totals.total + total,
         },
-        turns: [...state.turns, row].slice(-MAX_TURNS),
+        // Every settled Turn stays in the state: pricing a Turn needs its own
+        // buckets, routes and end time, so trimming rows would silently undercount
+        // the session total. The view trims only the detail rows it ships.
+        turns: [...state.turns, row],
         open: null,
       }
     }
     default:
       return state
+  }
+}
+
+/** Validate one token bucket record: the four disjoint counts plus optional reasoning. */
+function assertBuckets(value, where) {
+  if (typeof value !== 'object' || value === null) throw new TypeError(`usage-ledger: ${where} must be an object`)
+  for (const key of ['uncachedInput', 'cacheRead', 'cacheWrite', 'output']) {
+    if (!isCount(value[key])) throw new TypeError(`usage-ledger: ${where}.${key} must be a count`)
+  }
+  if (value.reasoning !== undefined && value.reasoning !== null && !isCount(value.reasoning)) {
+    throw new TypeError(`usage-ledger: ${where}.reasoning must be a count or null`)
+  }
+}
+
+/** Validate a route list; pricing reads `routes[0]`, so a missing list is fatal. */
+function assertRoutes(value, where) {
+  if (!Array.isArray(value)) throw new TypeError(`usage-ledger: ${where} must be an array`)
+  for (const route of value) {
+    if (typeof route !== 'string' || route.length === 0) throw new TypeError(`usage-ledger: ${where}[] must be non-empty strings`)
   }
 }
 
@@ -407,15 +449,28 @@ function parseState(value) {
     if (typeof row !== 'object' || row === null || !isCount(row.turn)) {
       throw new TypeError('usage-ledger: projection state.turns[] must carry a turn number')
     }
-    if (typeof row.tokens !== 'object' || row.tokens === null || !isCount(row.tokens.total)) {
-      throw new TypeError('usage-ledger: projection state.turns[].tokens must carry a total')
-    }
-    if (row.endedAt !== null && !isCount(row.endedAt)) {
+    assertBuckets(row.tokens, 'projection state.turns[].tokens')
+    if (!isCount(row.tokens.total)) throw new TypeError('usage-ledger: projection state.turns[].tokens must carry a total')
+    // A row without routes cannot be priced, and `wire.view` would throw on it.
+    assertRoutes(row.routes, 'projection state.turns[].routes')
+    if (row.endedAt !== null && row.endedAt !== undefined && !isCount(row.endedAt)) {
       throw new TypeError('usage-ledger: projection state.turns[].endedAt must be a timestamp or null')
     }
   }
-  if (open !== null && (typeof open !== 'object' || !isCount(open.turn))) {
-    throw new TypeError('usage-ledger: projection state.open must be null or an open turn')
+  if (open !== null) {
+    if (typeof open !== 'object' || !isCount(open.turn)) {
+      throw new TypeError('usage-ledger: projection state.open must be null or an open turn')
+    }
+    assertRoutes(open.routes, 'projection state.open.routes')
+    if (typeof open.byStep !== 'object' || open.byStep === null || Array.isArray(open.byStep)) {
+      throw new TypeError('usage-ledger: projection state.open.byStep must be an object')
+    }
+    for (const [step, bucket] of Object.entries(open.byStep)) {
+      assertBuckets(bucket, `projection state.open.byStep["${step}"]`)
+    }
+    if (open.startedAt !== null && !isCount(open.startedAt)) {
+      throw new TypeError('usage-ledger: projection state.open.startedAt must be a timestamp or null')
+    }
   }
   return value
 }
@@ -423,10 +478,17 @@ function parseState(value) {
 /** Validate the client-visible view. */
 function parseView(value) {
   if (typeof value !== 'object' || value === null) throw new TypeError('usage-ledger: view must be an object')
-  const { totals, turns } = value
+  const { totals, costs, unpriced, turns } = value
   if (typeof totals !== 'object' || totals === null || !isCount(totals.total)) {
     throw new TypeError('usage-ledger: view.totals.total must be a count')
   }
+  if (!Array.isArray(costs)) throw new TypeError('usage-ledger: view.costs must be an array')
+  for (const cost of costs) {
+    if (typeof cost !== 'object' || cost === null || typeof cost.amount !== 'number' || typeof cost.currency !== 'string') {
+      throw new TypeError('usage-ledger: view.costs[] must carry a numeric amount and a currency')
+    }
+  }
+  if (!isCount(unpriced)) throw new TypeError('usage-ledger: view.unpriced must be a count')
   if (!Array.isArray(turns)) throw new TypeError('usage-ledger: view.turns must be an array')
   for (const row of turns) {
     if (typeof row !== 'object' || row === null || !isCount(row.turn)) {
@@ -456,9 +518,18 @@ function ledgerProjection(config) {
         const cached = views.get(state)
         if (cached !== undefined) return cached
         // Money lives in the view, not in the state: editing the price table
-        // reprices every kept Turn without replaying a single event.
-        const turns = state.turns.map((row) => ({ ...row, cost: costOf(row.routes, row.tokens, row.endedAt, config.prices) }))
-        const value = { totals: state.totals, turns }
+        // reprices every kept Turn without replaying a single event. Every Turn is
+        // priced for the session total; only the newest rows travel as detail.
+        // Costs stay separated per currency — adding CNY to USD would be a lie.
+        const costs = new Map()
+        let unpriced = 0
+        const priced = state.turns.map((row) => {
+          const cost = costOf(row.routes, row.tokens, row.endedAt, config.prices)
+          if (cost === null) unpriced += 1
+          else costs.set(cost.currency, (costs.get(cost.currency) ?? 0) + cost.amount)
+          return { ...row, cost }
+        })
+        const value = { totals: state.totals, costs: costArray(costs), unpriced, turns: priced.slice(-MAX_TURNS) }
         views.set(state, value)
         return value
       },
@@ -587,16 +658,66 @@ function createWriter(config, ledgerPath, onAppend) {
   }
 }
 
-/** Read and parse the append-only ledger; a missing file is an empty ledger. */
-function readLedgerFile(ledgerPath) {
-  let text
-  try {
-    text = readFileSync(ledgerPath, 'utf8')
-  } catch (error) {
-    if (error instanceof Error && error.code === 'ENOENT') return { rows: [], skippedRows: 0 }
-    throw error
+/**
+ * Incremental reader of the append-only ledger.
+ *
+ * The file only ever grows, so re-reading it in full on every settings request
+ * and on every SSE tick is wasted work. This keeps one parsed snapshot and reads
+ * just the bytes appended since the last call; a torn trailing line stays
+ * unparsed until its newline arrives. A shrunk file (or a deleted one) resets
+ * the snapshot instead of serving stale rows.
+ * @param ledgerPath - absolute path of the JSONL ledger.
+ */
+export function createLedgerCache(ledgerPath) {
+  let snapshot = { rows: [], skippedRows: 0 }
+  let offset = 0
+
+  const reset = () => {
+    snapshot = { rows: [], skippedRows: 0 }
+    offset = 0
+    return snapshot
   }
-  return parseLedgerText(text)
+
+  return {
+    /** @returns {{ rows: object[], skippedRows: number }} the snapshot after absorbing new bytes. */
+    read() {
+      let size
+      try {
+        const stat = statSync(ledgerPath)
+        // A configured path that is not a file is a composition error, not an empty ledger.
+        if (!stat.isFile()) throw new TypeError(`usage-ledger: ${ledgerPath} is not a file`)
+        size = stat.size
+      } catch (error) {
+        if (error instanceof Error && error.code === 'ENOENT') return reset()
+        throw error
+      }
+      if (size === offset) return snapshot
+      if (size < offset) reset()
+      const length = size - offset
+      const buffer = Buffer.alloc(length)
+      const fd = openSync(ledgerPath, 'r')
+      let filled = 0
+      try {
+        while (filled < length) {
+          const bytes = readSync(fd, buffer, filled, length - filled, offset + filled)
+          if (bytes === 0) break
+          filled += bytes
+        }
+      } finally {
+        closeSync(fd)
+      }
+      if (filled === 0) return snapshot
+      const chunk = buffer.subarray(0, filled)
+      // Only whole lines are parsed; the tail after the last newline is re-read next time.
+      const cut = chunk.lastIndexOf(0x0a) + 1
+      if (cut > 0) {
+        const parsed = parseLedgerText(chunk.subarray(0, cut).toString('utf8'))
+        snapshot = { rows: [...snapshot.rows, ...parsed.rows], skippedRows: snapshot.skippedRows + parsed.skippedRows }
+      }
+      offset += cut
+      return snapshot
+    },
+  }
 }
 
 /** Directory scan fallback when sessionQuery is unavailable on this Host. */
@@ -751,7 +872,7 @@ function snapshotShrank(previous, next) {
  * A missing timestamp marks the matching ledger row voided; restoring the log
  * removes that flag again.
  */
-export function createTurnReconciler(ctx, ledgerPath, voided, voidedPath, onVoided) {
+export function createTurnReconciler(ctx, ledgerCache, voided, voidedPath, onVoided) {
   const known = new Map()
   let seenBackups = new Set(listSessionTidyBackupNames(ctx))
   let running = null
@@ -768,7 +889,7 @@ export function createTurnReconciler(ctx, ledgerPath, voided, voidedPath, onVoid
     }
     if (!Array.isArray(snapshots)) return
 
-    const ledger = readLedgerFile(ledgerPath)
+    const ledger = ledgerCache.read()
     const rowsBySession = new Map()
     for (const row of ledger.rows) {
       const bucket = rowsBySession.get(row.session)
@@ -1059,7 +1180,7 @@ function createLedgerEventsRoute(hub) {
  * Every answer is recomputed from the durable JSONL and the active Session
  * corpus, so a deletion is visible on the next refresh without rewriting rows.
  */
-function createLedgerRoute(ctx, config, ledgerPath, titles, titleWarmer, voided, turnReconciler) {
+function createLedgerRoute(ctx, config, ledgerCache, titles, titleWarmer, voided, turnReconciler) {
   return {
     kind: 'exact',
     path: '/api/usage-ledger/ledger',
@@ -1071,8 +1192,10 @@ function createLedgerRoute(ctx, config, ledgerPath, titles, titleWarmer, voided,
         return
       }
       try {
+        // One snapshot per request: the reconciler reads first, so this returns the
+        // cached rows instead of parsing the whole JSONL a second time.
         await turnReconciler.refresh()
-        const ledger = readLedgerFile(ledgerPath)
+        const ledger = ledgerCache.read()
         const { activeSessionIds, sessionInfo } = await readSessionContext(ctx, titles, titleWarmer)
         const report = buildLedgerReport(ledger.rows, {
           activeSessionIds,
@@ -1112,7 +1235,8 @@ export function apply(ctx, rawConfig) {
   )
   const voidedPath = voidedStorePathOf(ledgerPath)
   const voided = loadVoidedStore(voidedPath)
-  const turnReconciler = createTurnReconciler(ctx, ledgerPath, voided, voidedPath, () => changes.publish('voided'))
+  const ledgerCache = createLedgerCache(ledgerPath)
+  const turnReconciler = createTurnReconciler(ctx, ledgerCache, voided, voidedPath, () => changes.publish('voided'))
   const write = createWriter(config, ledgerPath, () => changes.publish('turn'))
   ctx.on('session/event', write)
   ctx.on('session/event', (session, event) => {
@@ -1137,7 +1261,7 @@ export function apply(ctx, rawConfig) {
     const webServer = webCtx.webServer
     if (webServer === undefined || typeof webServer.register !== 'function') return
     webCtx.effect(() => {
-      const disposeLedger = webServer.register(createLedgerRoute(ctx, config, ledgerPath, titles, titleWarmer, voided, turnReconciler))
+      const disposeLedger = webServer.register(createLedgerRoute(ctx, config, ledgerCache, titles, titleWarmer, voided, turnReconciler))
       const disposeEvents = webServer.register(createLedgerEventsRoute(changes))
       let disposed = false
       let lastSignature = null
