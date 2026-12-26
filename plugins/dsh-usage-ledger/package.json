@@ -1,13 +1,7 @@
 {
   "name": "dsh-usage-ledger",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "DeepSeek Harness 的逐轮 / 逐 Step token 费用账本：支持峰谷时段与调价档位、优先采信上游真实金额，底边栏显示本会话费用与逐轮明细，设置页「总账本」按会话统计并实时推送（含已删除归档与单轮删除冲减）。",
-  "keywords": [
-    "dsh-plugin",
-    "deepseek-harness",
-    "token-usage",
-    "cost-tracking"
-  ],
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -22,19 +16,9 @@
     "lib/report.js",
     "client.js",
     "cordis.patch.yml",
-    "README.md",
+    "README.zh.md",
     "locale"
   ],
-  "scripts": {
-    "test": "node --test test/usage-ledger.test.mjs test/client.test.mjs test/report.test.mjs"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/ac-c-cc/dsh-usage-ledger.git"
-  },
-  "engines": {
-    "dsh": ">=0.2.3-alpha.3"
-  },
   "license": "MIT",
   "dsh": {
     "bundle": {
