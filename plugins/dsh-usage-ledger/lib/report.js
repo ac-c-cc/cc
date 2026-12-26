@@ -84,7 +84,20 @@ function normalizeRow(raw) {
   const routes = Array.isArray(raw.routes)
     ? raw.routes.filter((route) => typeof route === 'string' && route.length > 0)
     : []
-  const steps = Array.isArray(raw.steps) ? raw.steps.map((step) => normalizeStep(step, routes)).filter((step) => step !== null) : []
+  const steps = []
+  // A row whose Steps do not parse cannot be priced from its remains: dropping the
+  // broken Step would quietly undercount the bill, so the whole Turn is flagged.
+  let broken = false
+  if (raw.steps !== undefined) {
+    if (!Array.isArray(raw.steps)) broken = true
+    else {
+      for (const step of raw.steps) {
+        const normalized = normalizeStep(step, routes)
+        if (normalized === null) broken = true
+        else steps.push(normalized)
+      }
+    }
+  }
   const real =
     typeof raw.real === 'object' && raw.real !== null && typeof raw.real.amount === 'number' && Number.isFinite(raw.real.amount) && raw.real.amount >= 0
       ? { amount: raw.real.amount, currency: typeof raw.real.currency === 'string' && raw.real.currency.length > 0 ? raw.real.currency : 'CNY' }
@@ -101,6 +114,7 @@ function normalizeRow(raw) {
     at: typeof raw.at === 'string' ? raw.at : new Date(endedAt).toISOString(),
     ...(steps.length === 0 ? {} : { steps }),
     ...(real === null ? {} : { real }),
+    ...(broken ? { broken: true } : {}),
     durationMs:
       typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) && raw.durationMs >= 0
         ? raw.durationMs
@@ -319,7 +333,7 @@ export function buildLedgerReport(rows, options) {
       group = newGroup(row.session)
       groups.set(row.session, group)
     }
-    const cost = normalizeCost(priceRow(row))
+    const cost = row.broken === true ? null : normalizeCost(priceRow(row))
     addGroupTurn(group, row, cost, voidedKeys.has(ledgerRowKey(row)))
   }
 

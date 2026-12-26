@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply, createLedgerCache, createTurnReconciler, name } from '../lib/index.js'
+import { buildLedgerReport, parseLedgerText } from '../lib/report.js'
 
 /** Build a fake cordis context that records the session/event handler and the projection. */
 function fakeContext() {
@@ -909,6 +910,147 @@ test('the ledger file keeps steps readable while the state keeps them compact', 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('an off-peak window that crosses midnight covers both sides of it', () => {
+  const ctx = fakeContext()
+  apply(ctx, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    prices: {
+      [route]: [
+        period({ input: 2, output: 8 }),
+        period({ input: 1, output: 4, daily: { from: '22:00', until: '06:00' } }),
+      ],
+    },
+  })
+  const definition = projectionOf(ctx)
+  const priceAt = (hour) => {
+    const at = new Date(2026, 11, 20, hour, 0, 0).getTime()
+    const state = fold(definition, [
+      turnStart(1),
+      { type: 'assistant/message', time: at, data: { turn: 1, step: 1, usage: usage(1_000_000, 0), message: { source: { provider: 'local-proxy', model: 'deepseek-v4.1-flash' } } } },
+      turnEndAt(1, at),
+    ])
+    return definition.wire.view(state).turns[0].cost.amount
+  }
+  assert.equal(priceAt(23), 1)
+  assert.equal(priceAt(3), 1)
+  // The window is half-open: 06:00 already belongs to the peak entry.
+  assert.equal(priceAt(6), 2)
+  assert.equal(priceAt(12), 2)
+})
+
+test('the configured timezone, not the machine zone, decides peak and off-peak', () => {
+  const ctx = fakeContext()
+  apply(ctx, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    timezone: 'Asia/Shanghai',
+    prices: {
+      [route]: [
+        period({ input: 2, output: 8 }),
+        period({ input: 1, output: 4, daily: { from: '00:30', until: '08:30' } }),
+      ],
+    },
+  })
+  const definition = projectionOf(ctx)
+  const message = (step, time) => ({
+    type: 'assistant/message',
+    time,
+    data: { turn: 1, step, usage: usage(1_000_000, 0), message: { source: { provider: 'local-proxy', model: 'deepseek-v4.1-flash' } } },
+  })
+  // 00:00Z is 08:00 in Shanghai (off-peak); 01:00Z is 09:00 there (peak).
+  const valley = Date.UTC(2026, 11, 20, 0, 0, 0)
+  const peak = Date.UTC(2026, 11, 20, 1, 0, 0)
+  const state = fold(definition, [turnStart(1), message(1, valley), message(2, peak), turnEndAt(1, peak)])
+
+  assert.equal(definition.wire.view(state).turns[0].cost.amount, 3)
+  assert.equal(definition.wire.view(state).timezone, 'Asia/Shanghai')
+})
+
+test('a bare date boundary is midnight in the configured timezone', () => {
+  const ctx = fakeContext()
+  apply(ctx, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    timezone: 'Asia/Shanghai',
+    prices: { [route]: period({ from: '2026-12-01', input: 1, output: 4 }) },
+  })
+  const definition = projectionOf(ctx)
+  const at = Date.UTC(2026, 11, 2, 0, 0, 0)
+  const state = fold(definition, [
+    turnStart(1),
+    {
+      type: 'assistant/message',
+      time: at,
+      data: { turn: 1, step: 1, usage: usage(1_000_000, 0), message: { source: { provider: 'local-proxy', model: 'deepseek-v4.1-flash' } } },
+    },
+    turnEndAt(1, at),
+  ])
+
+  // Midnight on 2026-12-01 in Shanghai is 2026-11-30T16:00Z.
+  assert.equal(definition.wire.view(state).turns[0].cost.priceFrom, '2026-11-30T16:00:00.000Z')
+})
+
+test('the ledger cache resets on truncation, rotation and same-size rewrites', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const ledger = join(dir, 'ledger.jsonl')
+  const line = (turn) =>
+    `${JSON.stringify({
+      session: 'session-1',
+      turn,
+      routes: ['local-proxy/deepseek-v4.1-flash'],
+      tokens: { uncachedInput: 10, cacheRead: 0, cacheWrite: 0, output: 1, total: 11 },
+      at: '2026-12-18T01:00:00.000Z',
+    })}\n`
+  try {
+    writeFileSync(ledger, line(1))
+    const cache = createLedgerCache(ledger)
+    assert.deepEqual(cache.read().rows.map((row) => row.turn), [1])
+
+    appendFileSync(ledger, line(2))
+    assert.deepEqual(cache.read().rows.map((row) => row.turn), [1, 2])
+
+    writeFileSync(ledger, line(3))
+    assert.deepEqual(cache.read().rows.map((row) => row.turn), [3])
+
+    // Same byte length, different content: only the mtime betrays the rewrite.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    writeFileSync(ledger, line(4))
+    assert.deepEqual(cache.read().rows.map((row) => row.turn), [4])
+
+    // Rotation: a longer file whose consumed prefix no longer matches.
+    writeFileSync(ledger, line(5) + line(6) + line(7))
+    assert.deepEqual(cache.read().rows.map((row) => row.turn), [5, 6, 7])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a turn with an unparseable step stays unpriced instead of undercounting', () => {
+  const line = JSON.stringify({
+    session: 'session-1',
+    turn: 1,
+    routes: ['local-proxy/deepseek-v4.1-flash'],
+    tokens: { uncachedInput: 20, cacheRead: 0, cacheWrite: 0, output: 2, total: 22 },
+    at: '2026-12-18T01:00:00.000Z',
+    steps: [
+      { at: '2026-12-18T00:59:00.000Z', route: 'local-proxy/deepseek-v4.1-flash', tokens: { uncachedInput: 10, cacheRead: 0, cacheWrite: 0, output: 1 } },
+      { at: '2026-12-18T01:00:00.000Z', route: 'local-proxy/deepseek-v4.1-flash', tokens: { uncachedInput: 'ten' } },
+    ],
+  })
+  const { rows } = parseLedgerText(`${line}\n`)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].broken, true)
+
+  const report = buildLedgerReport(rows, {
+    priceRow: () => ({ amount: 1, currency: 'CNY' }),
+    activeSessionIds: new Set(['session-1']),
+    sessionInfo: new Map(),
+  })
+  assert.equal(report.sessions[0].unpriced, 1)
+  assert.deepEqual(report.sessions[0].costs, [])
 })
 
 test('a rewrite that keeps the event count still triggers reconciliation', async () => {

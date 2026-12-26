@@ -47,10 +47,11 @@ const DEFAULTS = Object.freeze({
   includeZeroTurns: false,
   log: true,
   prices: undefined,
+  timezone: undefined,
 })
 
 /** Accepted configuration keys, so a typo fails loudly instead of silently. */
-const CONFIG_KEYS = new Set(['path', 'includeSubagents', 'includeZeroTurns', 'log', 'prices'])
+const CONFIG_KEYS = new Set(['path', 'includeSubagents', 'includeZeroTurns', 'log', 'prices', 'timezone'])
 
 /** Optional per-period keys, all expressed per 1,000,000 tokens. */
 const PRICE_KEYS = new Set(['from', 'until', 'input', 'cacheRead', 'cacheWrite', 'output', 'currency', 'daily'])
@@ -240,17 +241,62 @@ function round6(value) {
 /** A bare calendar date (`2026-10-01`), resolved in the operator's timezone. */
 const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/u
 
+/** Cached wall-clock readers, one formatter per IANA zone. */
+const zoneFormatters = new Map()
+
+/** The wall clock of one instant in a zone; local time when no zone is configured. */
+function wallClock(at, zone) {
+  if (zone === undefined) {
+    const date = new Date(at)
+    return { year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate(), hour: date.getHours(), minute: date.getMinutes(), second: date.getSeconds() }
+  }
+  let formatter = zoneFormatters.get(zone)
+  if (formatter === undefined) {
+    formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: zone,
+      hour12: false,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    })
+    zoneFormatters.set(zone, formatter)
+  }
+  const parts = {}
+  for (const part of formatter.formatToParts(at)) {
+    if (part.type !== 'literal') parts[part.type] = Number(part.value)
+  }
+  return { year: parts.year, month: parts.month, day: parts.day, hour: parts.hour % 24, minute: parts.minute, second: parts.second }
+}
+
+/** How far the zone's wall clock is ahead of UTC at one instant. */
+function zoneOffsetMs(at, zone) {
+  const wall = wallClock(at, zone)
+  return Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, wall.second) - Math.floor(at / 1000) * 1000
+}
+
+/** Midnight of one calendar day in a zone. */
+function instantOfDate(year, month, day, zone) {
+  if (zone === undefined) return new Date(year, month, day).getTime()
+  const utc = Date.UTC(year, month, day)
+  // Two passes settle the offset even when the date sits on a DST switch.
+  return utc - zoneOffsetMs(utc - zoneOffsetMs(utc, zone), zone)
+}
+
 /**
  * Resolve one instant from a price period boundary.
  *
- * A bare `YYYY-MM-DD` means midnight *local* time — the operator writes a date,
- * not a UTC instant, so a period starting `2026-10-01` begins when that day
- * begins where they are. Anything else goes through `Date.parse`.
+ * A bare `YYYY-MM-DD` means midnight in the configured `timezone` (local time when
+ * unset) — the operator writes a date, not a UTC instant. Anything else goes
+ * through `Date.parse`.
  * @param value - epoch milliseconds or any `Date.parse`-able string.
  * @param where - diagnostic prefix.
+ * @param zone - IANA timezone name, or undefined for local time.
  * @returns epoch milliseconds.
  */
-function parseInstant(value, where) {
+function parseInstant(value, where, zone) {
   const invalid = () =>
     new TypeError(`usage-ledger: ${where} must be epoch milliseconds or a date string such as "2026-11-01"`)
   if (typeof value === 'number' && Number.isFinite(value)) return value
@@ -260,11 +306,12 @@ function parseInstant(value, where) {
       const year = Number(date[1])
       const month = Number(date[2]) - 1
       const day = Number(date[3])
-      const at = new Date(year, month, day)
+      const at = instantOfDate(year, month, day, zone)
+      const wall = wallClock(at, zone)
       // `Date.parse('2026-02-30')` silently rolls over to March; a typo must not
       // become a price boundary, so the round-trip is checked instead.
-      if (at.getFullYear() !== year || at.getMonth() !== month || at.getDate() !== day) throw invalid()
-      return at.getTime()
+      if (wall.year !== year || wall.month !== month + 1 || wall.day !== day) throw invalid()
+      return at
     }
     const parsed = Date.parse(value)
     if (Number.isFinite(parsed)) return parsed
@@ -283,11 +330,13 @@ function parseClock(value, where) {
   throw new TypeError(`usage-ledger: ${where} must be a local clock time such as "08:30"`)
 }
 
-/** Whether one instant falls inside a period's daily wall-clock window. */
-function inDailyWindow(daily, at) {
-  const date = new Date(at)
-  const minutes = date.getHours() * 60 + date.getMinutes()
-  return minutes >= daily.from && minutes < daily.until
+/** Whether one instant falls inside a period's daily wall-clock window (may cross midnight). */
+function inDailyWindow(daily, at, zone) {
+  const wall = wallClock(at, zone)
+  const minutes = wall.hour * 60 + wall.minute
+  if (daily.from < daily.until) return minutes >= daily.from && minutes < daily.until
+  // `from > until` wraps midnight, e.g. 22:00–06:00.
+  return minutes >= daily.from || minutes < daily.until
 }
 
 /**
@@ -302,7 +351,7 @@ function inDailyWindow(daily, at) {
  * @param where - diagnostic prefix.
  * @returns the normalized period.
  */
-function normalizePeriod(item, where) {
+function normalizePeriod(item, where, zone) {
   if (typeof item !== 'object' || item === null || Array.isArray(item)) {
     throw new TypeError(`usage-ledger: ${where} must be an object`)
   }
@@ -318,8 +367,8 @@ function normalizePeriod(item, where) {
     }
     numbers[key] = value
   }
-  const from = item.from === undefined ? 0 : parseInstant(item.from, `${where}.from`)
-  const until = item.until === undefined ? Infinity : parseInstant(item.until, `${where}.until`)
+  const from = item.from === undefined ? 0 : parseInstant(item.from, `${where}.from`, zone)
+  const until = item.until === undefined ? Infinity : parseInstant(item.until, `${where}.until`, zone)
   if (until <= from) throw new TypeError(`usage-ledger: ${where}.until must be later than ${where}.from`)
   const currency = item.currency === undefined ? DEFAULT_CURRENCY : item.currency
   if (typeof currency !== 'string' || currency.length === 0) {
@@ -335,12 +384,12 @@ function normalizePeriod(item, where) {
     }
     const windowFrom = parseClock(item.daily.from, `${where}.daily.from`)
     const windowUntil = parseClock(item.daily.until, `${where}.daily.until`)
-    if (windowUntil <= windowFrom) {
-      throw new TypeError(`usage-ledger: ${where}.daily.until must be later than ${where}.daily.from`)
+    if (windowUntil === windowFrom) {
+      throw new TypeError(`usage-ledger: ${where}.daily window must not be empty`)
     }
     daily = { from: windowFrom, until: windowUntil }
   }
-  return { from, until, input: numbers.input, cacheRead: numbers.cacheRead, cacheWrite: numbers.cacheWrite, output: numbers.output, currency, daily }
+  return { from, until, input: numbers.input, cacheRead: numbers.cacheRead, cacheWrite: numbers.cacheWrite, output: numbers.output, currency, daily, zone }
 }
 
 /**
@@ -348,7 +397,7 @@ function normalizePeriod(item, where) {
  * @param raw - `config.prices`.
  * @returns route → periods sorted by `from`, or undefined when unconfigured.
  */
-function normalizePrices(raw) {
+function normalizePrices(raw, zone) {
   if (raw === undefined) return undefined
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new TypeError('usage-ledger: config.prices must be an object keyed by "provider/model"')
@@ -360,7 +409,11 @@ function normalizePrices(raw) {
       throw new TypeError(`usage-ledger: config.prices["${route}"] must contain at least one price period`)
     }
     const periods = list.map((item, index) =>
-      normalizePeriod(item, list.length === 1 ? `config.prices["${route}"]` : `config.prices["${route}"][${index}]`),
+      normalizePeriod(
+        item,
+        list.length === 1 ? `config.prices["${route}"]` : `config.prices["${route}"][${index}]`,
+        zone,
+      ),
     )
     periods.sort((left, right) => left.from - right.from)
     table.set(route, periods)
@@ -382,7 +435,7 @@ function periodFor(periods, at) {
   let winner
   for (const period of periods) {
     if (period.from > at || at >= period.until) continue
-    if (period.daily !== undefined && !inDailyWindow(period.daily, at)) continue
+    if (period.daily !== undefined && !inDailyWindow(period.daily, at, period.zone)) continue
     if (winner === undefined) winner = period
     else if (period.daily !== undefined && winner.daily === undefined) winner = period
     else if (period.daily === undefined && winner.daily !== undefined) continue
@@ -500,7 +553,19 @@ function normalizeConfig(raw) {
   for (const key of ['includeSubagents', 'includeZeroTurns', 'log']) {
     if (typeof merged[key] !== 'boolean') throw new TypeError(`usage-ledger: config.${key} must be a boolean`)
   }
-  return { ...merged, prices: normalizePrices(merged.prices) }
+  const zone = merged.timezone
+  if (zone !== undefined) {
+    if (typeof zone !== 'string' || zone.length === 0) {
+      throw new TypeError('usage-ledger: config.timezone must be an IANA name such as "Asia/Shanghai"')
+    }
+    // `Intl` is the authority: an unknown zone must fail at composition, not at read time.
+    try {
+      new Intl.DateTimeFormat('en-CA', { timeZone: zone }).format(0)
+    } catch {
+      throw new TypeError(`usage-ledger: config.timezone "${zone}" is not a known IANA timezone`)
+    }
+  }
+  return { ...merged, prices: normalizePrices(merged.prices, zone) }
 }
 
 /** Resolve the configured ledger path: `~` is the user home, relative paths live under it. */
@@ -713,7 +778,7 @@ function parseState(value) {
 /** Validate the client-visible view. */
 function parseView(value) {
   if (typeof value !== 'object' || value === null) throw new TypeError('usage-ledger: view must be an object')
-  const { totals, costs, unpriced, turns } = value
+  const { totals, costs, unpriced, timezone, turns } = value
   if (typeof totals !== 'object' || totals === null || !isCount(totals.total)) {
     throw new TypeError('usage-ledger: view.totals.total must be a count')
   }
@@ -724,6 +789,9 @@ function parseView(value) {
     }
   }
   if (!isCount(unpriced)) throw new TypeError('usage-ledger: view.unpriced must be a count')
+  if (timezone !== null && timezone !== undefined && typeof timezone !== 'string') {
+    throw new TypeError('usage-ledger: view.timezone must be a zone name or null')
+  }
   if (!Array.isArray(turns)) throw new TypeError('usage-ledger: view.turns must be an array')
   for (const row of turns) {
     if (typeof row !== 'object' || row === null || !isCount(row.turn)) {
@@ -769,7 +837,8 @@ function ledgerProjection(config) {
           const { steps, real, ...detail } = row
           return { ...detail, cost }
         })
-        const value = { totals: state.totals, costs: costArray(costs), unpriced, turns: priced.slice(-MAX_TURNS) }
+        const timezone = config.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? null
+        const value = { totals: state.totals, costs: costArray(costs), unpriced, timezone, turns: priced.slice(-MAX_TURNS) }
         views.set(state, value)
         return value
       },
@@ -923,30 +992,69 @@ function createWriter(config, ledgerPath, onAppend) {
  * @param ledgerPath - absolute path of the JSONL ledger.
  */
 export function createLedgerCache(ledgerPath) {
+  const TAIL_BYTES = 128
+  const HEAD_BYTES = 512
   let snapshot = { rows: [], skippedRows: 0 }
   let offset = 0
+  let head = Buffer.alloc(0)
+  let tail = Buffer.alloc(0)
 
   const reset = () => {
     snapshot = { rows: [], skippedRows: 0 }
     offset = 0
+    head = Buffer.alloc(0)
+    tail = Buffer.alloc(0)
     return snapshot
+  }
+
+  /** Read `length` bytes at `position`, or null when the file is shorter there. */
+  const readBytes = (position, length) => {
+    const buffer = Buffer.alloc(length)
+    const fd = openSync(ledgerPath, 'r')
+    try {
+      let filled = 0
+      while (filled < length) {
+        const bytes = readSync(fd, buffer, filled, length - filled, position + filled)
+        if (bytes === 0) break
+        filled += bytes
+      }
+      return filled === length ? buffer : null
+    } finally {
+      closeSync(fd)
+    }
+  }
+
+  /**
+   * Whether the bytes already consumed are still the same ones.
+   *
+   * Size alone cannot tell an append from a rotation: a replaced or rewritten file
+   * may be longer, equal, or shorter. The head and the tail of the consumed region
+   * are cheap (640 B) and catch all three, independent of mtime granularity.
+   */
+  const consumedBytesIntact = () => {
+    const headNow = readBytes(0, head.length)
+    if (headNow === null || !headNow.equals(head)) return false
+    const tailNow = readBytes(offset - tail.length, tail.length)
+    return tailNow !== null && tailNow.equals(tail)
   }
 
   return {
     /** @returns {{ rows: object[], skippedRows: number }} the snapshot after absorbing new bytes. */
     read() {
-      let size
+      let stat
       try {
-        const stat = statSync(ledgerPath)
+        stat = statSync(ledgerPath)
         // A configured path that is not a file is a composition error, not an empty ledger.
         if (!stat.isFile()) throw new TypeError(`usage-ledger: ${ledgerPath} is not a file`)
-        size = stat.size
       } catch (error) {
         if (error instanceof Error && error.code === 'ENOENT') return reset()
         throw error
       }
+      const size = stat.size
+      // Truncation, an in-place rewrite with the same byte length, and a rotation
+      // that replaced the consumed prefix all invalidate the snapshot.
+      if (offset > 0 && (size < offset || !consumedBytesIntact())) reset()
       if (size === offset) return snapshot
-      if (size < offset) reset()
       const length = size - offset
       const buffer = Buffer.alloc(length)
       const fd = openSync(ledgerPath, 'r')
@@ -967,6 +1075,8 @@ export function createLedgerCache(ledgerPath) {
       if (cut > 0) {
         const parsed = parseLedgerText(chunk.subarray(0, cut).toString('utf8'))
         snapshot = { rows: [...snapshot.rows, ...parsed.rows], skippedRows: snapshot.skippedRows + parsed.skippedRows }
+        tail = Buffer.concat([tail, chunk.subarray(0, cut)]).subarray(-TAIL_BYTES)
+        if (head.length < HEAD_BYTES) head = Buffer.concat([head, chunk.subarray(0, cut)]).subarray(0, HEAD_BYTES)
       }
       offset += cut
       return snapshot
@@ -1469,7 +1579,11 @@ function createLedgerRoute(ctx, config, ledgerCache, titles, titleWarmer, voided
           voidedKeys: new Set(voided.keys()),
           now: Date.now(),
         })
-        sendJson(response, 200, report)
+        // The settings page shows which zone decided the price windows.
+        sendJson(response, 200, {
+          ...report,
+          timezone: config.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? null,
+        })
       } catch (error) {
         console.log(`[usage-ledger] cannot build general ledger: ${error instanceof Error ? error.message : String(error)}`)
         sendJson(response, 500, { error: '读取总账本失败，请稍后重试。' })

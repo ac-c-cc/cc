@@ -991,6 +991,10 @@ window.__ModuleLoader__.load({
       if (report.skippedRows > 0) {
         children.push(h('div', { style: ledgerStyles.detailsNote, key: 'skipped' }, '已跳过账本文件中 ' + report.skippedRows + ' 条无法解析的记录。'))
       }
+      if (typeof report.timezone === 'string' && report.timezone.length > 0) {
+        // Price windows and bare dates are resolved in this zone, so it belongs on screen.
+        children.push(h('div', { style: ledgerStyles.detailsNote, key: 'timezone' }, '计价时区：' + report.timezone))
+      }
       children.push(h('section', { style: ledgerStyles.section, key: 'active', 'data-usage-ledger-active': '' }, [
         h('div', { style: ledgerStyles.sectionHeader, key: 'header' }, [
           h('h3', { style: ledgerStyles.sectionTitle, key: 'title' }, '现存会话'),
