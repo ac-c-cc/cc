@@ -2,11 +2,11 @@
 
 给 DeepSeek Harness 装一本 **token 费用账本**，三个面：
 
-- **底边栏**：输入框下方那排统计控件里多一枚「费用 ¥0.0035」，点开就是本会话**费用累计**与**逐轮明细**（每轮费用、token 四桶、缓存命中率、结算价目日期、结束原因）。
+- **底边栏**：输入框下方那排统计控件里多一枚「费用 ¥0.0035」，点开就是本会话**费用累计**与**逐轮明细**（每轮费用、token 四桶、缓存命中率、结算价目日期、结束原因）；累计覆盖全部已结算轮次，明细取最近 20 轮。
 - **设置 → 总账本**：带账本页图标，按会话汇总全部历史消耗，可逐会话展开到每一轮；变更通过 SSE 实时推送并自动刷新；已经不存在的会话统一归入「已删除」栏，仍可展开查看逐轮明细。
-- **文件**：每轮（Turn）结束追加一行 JSONL，记录这一轮实际用了哪个模型、四类 token 桶、按当期价目算出的费用、耗时，方便 `jq`／报表／对账。
+- **文件**：每轮（Turn）结束追加一行 JSONL，记录这一轮实际用了哪些模型、四类 token 桶、逐 Step 结算时间/路由/用量、费用与耗时，方便 `jq`／报表／对账。
 
-费用按**价目生效时间**计：每一轮都用「该轮结束那一刻生效的价格」算，调价以后历史轮次会各自按自己的时段重算，不会一辈子锁死一个单价。它不写 Session 日志、不改任何会话状态，卸载后只是不再追加与不再显示。
+费用按**价目生效时间与峰谷时段**计：多 Step 的一轮按每个 Step 的结算时刻分别选档，调价后的历史轮次会各自重算，不会一辈子锁死一个单价；上游若直接上报了真实金额则优先采信。它不写 Session 日志、不改任何会话状态，卸载后只是不再追加与不再显示。
 
 ## 安装
 
@@ -45,7 +45,7 @@
 
 设置里新增了「总账本」页（`settings.section`），读取的是整份 JSONL，不再只限当前会话的最近 20 轮。打开速度做过专项优化：报表请求不再同步回放所有会话日志取标题，实测热打开约 **22ms**（接口约 7–10ms），此前约 **570ms**。账本文件的读取是 append-only 增量缓存——只解析上次读完之后新追加的字节，同一次请求里对账与报表复用同一份快照，后台 1.5s 的变更探测和 SSE 刷新也不会把整份文件重读一遍。
 
-- 顶部显示全部费用、总 token 四桶、总轮次、现存/已删除会话数、整体缓存命中率。顶部「总 token」的大号数值把「亿/万」单位单独用 13px 小字显示；界面其余 token 计数也统一写作 `token`。费用按当前 `config.prices` 和每轮自己的结束时间重算，和底边栏口径一致。
+- 顶部显示全部费用、总 token 四桶、总轮次、现存/已删除会话数、整体缓存命中率。顶部「总 token」的大号数值把「亿/万」单位单独用 13px 小字显示；界面其余 token 计数也统一写作 `token`。每轮按 JSONL 里的 Step 结算时间与路由，用当前 `config.prices` 重新逐 Step 计价（有 `real` 时优先真实金额），和底边栏口径一致。
 - **现存会话**按最近记账时间排序：每行显示标题（没有标题时退回短会话 id）、轮次、工作目录、最近时间、费用和 token 数；左侧展开箭头是 18px 描边 SVG（原来的文字小三角改为同尺寸容器），点开后可看该会话的 token 四桶与逐轮明细（每轮的时间、费用、路由、结束原因、耗时、缓存命中率、四桶）。
 - **已删除**栏汇总所有当前会话库中已不存在的会话消耗。整栏合计 token/费用，展开后按已删除会话分组，每个会话仍可继续展开到逐轮。判断标准是 `sessionQuery.listSessions()` 里是否还存在这个 id；会话删除后账本行不删除，所以变更推到页面后消耗自动归入这里。
 - 设置导航为「总账本」注册了单独的 `settings.section.icon`：一张带横线和两行金额的账本页，描边用 `currentColor`，跟随宿主亮/暗主题，不再回退成默认齿轮。
@@ -103,7 +103,7 @@
 默认写入 `~/.dsh/usage/token-ledger.jsonl`（即 `C:\Users\<你>\.dsh\usage\token-ledger.jsonl`），目录会自动创建。真实样例：
 
 ```json
-{"at":"2026-10-21T09:11:45.352Z","session":"session-7bfcbc46-6c65-4644-b129-de29305326e0","cwd":"E:\\cc","origin":null,"turn":1,"reason":"completed","routes":["local-proxy/deepseek-v4.1-flash-1017"],"tokens":{"uncachedInput":4980,"cacheRead":5120,"cacheWrite":0,"output":54,"reasoning":null,"total":10154},"cost":{"amount":0.0037,"currency":"CNY","priceFrom":"2026-10-01T00:00:00.000Z"},"durationMs":2309}
+{"at":"2026-10-21T09:11:45.352Z","session":"session-7bfcbc46-6c65-4644-b129-de29305326e0","cwd":"E:\\cc","origin":null,"turn":1,"reason":"completed","routes":["local-proxy/deepseek-v4.1-flash-1017"],"tokens":{"uncachedInput":4980,"cacheRead":5120,"cacheWrite":0,"output":54,"reasoning":null,"total":10154},"steps":[{"at":"2026-10-21T09:11:43.100Z","route":"local-proxy/deepseek-v4.1-flash-1017","tokens":{"uncachedInput":4980,"cacheRead":5120,"cacheWrite":0,"output":54}}],"cost":{"amount":0.0037,"currency":"CNY","priceFrom":"2026-10-01T00:00:00.000Z"},"durationMs":2309}
 ```
 
 | 字段 | 含义 |
@@ -112,11 +112,13 @@
 | `cwd` / `origin` | 会话工作目录；子代理会带 `"origin":"subagent"` |
 | `turn` / `reason` | 轮次序号；结束原因 `completed` / `aborted` / `blocked` / `error` / `max-tokens` / `interrupted` / `forked` |
 | `routes` | 本轮实际路由到的 `provider/model`；换过模型就是多个 |
+| `steps` | 每个 Step 的可读计价明细：`{ at, route, tokens }`，用于跨峰谷/调价边界逐 Step 计价；旧记录没有该字段时回退为整轮结束时刻计价 |
+| `real` | 上游直接上报的整轮真实金额（各 Step 同币种时汇总）`{ amount, currency, provider: true }`；没有则省略 |
+| `cost` | 写入时按当期价目与 Step 结算时刻估算的 `{amount, currency, priceFrom?}`；有 `real` 时优先它并带 `provider: true`；不可证明时为 `null` |
 | `tokens.uncachedInput` | 未命中缓存的输入 |
 | `tokens.cacheRead` / `tokens.cacheWrite` | 缓存读 / 写 |
 | `tokens.output` | 输出（`reasoning` 已含在 output 内，单列仅供参考） |
 | `tokens.total` | 四桶之和 |
-| `cost` | 写入那一刻按当期价目算出的 `{amount, currency, priceFrom}`；不可证明时为 `null` |
 | `durationMs` | 本轮墙钟时长 |
 
 速查：
@@ -161,4 +163,4 @@ Get-Content "$env:USERPROFILE\.dsh\usage\token-ledger.jsonl" |
 node --test test/usage-ledger.test.mjs test/client.test.mjs test/report.test.mjs
 ```
 
-51 项：宿主半边用假的 cordis context 喂合成 `session/event`（多步求和、重试替换、流式 usage 回退、坏数据拒绝、子代理过滤、单档/多档价目、跨档重算、`until` 边界、早于首档不计价、坏价目拒绝、路径不可写不炸、投影逐轮行/JSON 往返/忽略事件不重发/坏 checkpoint 拒绝/20 行上限、半途重载不写部分轮次）；客户端半边用假的 `window.__ModuleLoader__` + 假 `react` 装载 `client.js`，验清单字段、槽位注册、底边栏金额与逐轮细节、未计价显示 `—`、空会话兜底，总账本的会话汇总、已删除归档、展开明细和格式、`token` 文案与小号亿/万单位、18px SVG 展开箭头、导航图标 SVG、推送连接/重连状态；`report.test.mjs` 还覆盖 JSONL 坏行容错、按会话聚合、多币种合计、已删除判定、Host 已认证接口、SSE 首帧、写入后推送 `turn`、标题推送、断开退订，以及标题缓存不阻塞冷打开、后台预热后通过 SSE 刷新、缓存持久化与损坏容错；客户端另验刷新按钮三字状态、62px 宽度、过渡/呼吸动画、无障碍属性与已冲减标记。`report.test.mjs` 同时覆盖缺失时间戳判定、冲减边车往返与损坏容错、会话日志改写后的总账扣减、SSE `voided` 通知。
+67 项：宿主半边用假的 cordis context 喂合成 `session/event`（多步求和、重试替换、流式 usage 回退、坏数据拒绝、子代理过滤、单档/多档价目、跨档重算、`until` 边界、早于首档不计价、坏价目拒绝、路径不可写不炸、投影逐轮行/JSON 往返/忽略事件不重发/坏 checkpoint 拒绝/20 行上限、半途重载不写部分轮次）；客户端半边用假的 `window.__ModuleLoader__` + 假 `react` 装载 `client.js`，验清单字段、槽位注册、底边栏金额与逐轮细节、未计价显示 `—`、空会话兜底，总账本的会话汇总、已删除归档、展开明细和格式、`token` 文案与小号亿/万单位、18px SVG 展开箭头、导航图标 SVG、推送连接/重连状态；`report.test.mjs` 还覆盖 JSONL 坏行容错、按会话聚合、多币种合计、已删除判定、Host 已认证接口、SSE 首帧、写入后推送 `turn`、标题推送、断开退订，以及标题缓存不阻塞冷打开、后台预热后通过 SSE 刷新、缓存持久化与损坏容错；客户端另验刷新按钮三字状态、62px 宽度、过渡/呼吸动画、无障碍属性与已冲减标记。新测试还覆盖逐 Step 峰谷/调价边界计价、多路由 Step、长轮次一次舍入、上游真实金额优先、投影紧凑元组与 JSONL 可读 steps、等长日志改写的冲减触发、增量 JSONL 缓存只读新字节及总额多币种累计。`report.test.mjs` 同时覆盖缺失时间戳判定、冲减边车往返与损坏容错、会话日志改写后的总账扣减、SSE `voided` 通知。
