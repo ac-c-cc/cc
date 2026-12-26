@@ -54,7 +54,7 @@ const DEFAULTS = Object.freeze({
 const CONFIG_KEYS = new Set(['path', 'includeSubagents', 'includeZeroTurns', 'log', 'prices', 'timezone'])
 
 /** Optional per-period keys, all expressed per 1,000,000 tokens. */
-const PRICE_KEYS = new Set(['from', 'until', 'input', 'cacheRead', 'cacheWrite', 'output', 'currency', 'daily'])
+const PRICE_KEYS = new Set(['from', 'until', 'input', 'cacheRead', 'cacheWrite', 'output', 'currency', 'daily', 'excludeDates'])
 
 /** Whether a value is a safe non-negative integer token count. */
 function isCount(value) {
@@ -331,12 +331,24 @@ function parseClock(value, where) {
 }
 
 /** Whether one instant falls inside a period's daily wall-clock window (may cross midnight). */
-function inDailyWindow(daily, at, zone) {
-  const wall = wallClock(at, zone)
-  const minutes = wall.hour * 60 + wall.minute
+function inDailyWindow(daily, at, zone, wall) {
+  const clock = wall ?? wallClock(at, zone)
+  const minutes = clock.hour * 60 + clock.minute
   if (daily.from < daily.until) return minutes >= daily.from && minutes < daily.until
   // `from > until` wraps midnight, e.g. 22:00–06:00.
   return minutes >= daily.from || minutes < daily.until
+}
+
+/** ISO weekday of a wall-clock reading: 1 = Monday … 7 = Sunday. */
+function isoWeekday(wall) {
+  const day = new Date(Date.UTC(wall.year, wall.month - 1, wall.day)).getUTCDay()
+  return day === 0 ? 7 : day
+}
+
+/** A wall-clock date as `YYYY-MM-DD`, the key used by `excludeDates`. */
+function dateKey(wall) {
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${wall.year}-${pad(wall.month)}-${pad(wall.day)}`
 }
 
 /**
@@ -380,16 +392,50 @@ function normalizePeriod(item, where, zone) {
       throw new TypeError(`usage-ledger: ${where}.daily must be an object such as { from: "00:30", until: "08:30" }`)
     }
     for (const key of Object.keys(item.daily)) {
-      if (key !== 'from' && key !== 'until') throw new TypeError(`usage-ledger: unknown daily key "${key}" in ${where}`)
+      if (key !== 'from' && key !== 'until' && key !== 'weekdays') {
+        throw new TypeError(`usage-ledger: unknown daily key "${key}" in ${where}`)
+      }
     }
     const windowFrom = parseClock(item.daily.from, `${where}.daily.from`)
     const windowUntil = parseClock(item.daily.until, `${where}.daily.until`)
     if (windowUntil === windowFrom) {
       throw new TypeError(`usage-ledger: ${where}.daily window must not be empty`)
     }
-    daily = { from: windowFrom, until: windowUntil }
+    let weekdays
+    if (item.daily.weekdays !== undefined) {
+      if (!Array.isArray(item.daily.weekdays) || item.daily.weekdays.length === 0) {
+        throw new TypeError(`usage-ledger: ${where}.daily.weekdays must be a non-empty array of 1–7`)
+      }
+      weekdays = new Set()
+      for (const day of item.daily.weekdays) {
+        if (!Number.isInteger(day) || day < 1 || day > 7) {
+          throw new TypeError(`usage-ledger: ${where}.daily.weekdays[] must be integers 1 (Monday) to 7 (Sunday)`)
+        }
+        weekdays.add(day)
+      }
+    }
+    daily = { from: windowFrom, until: windowUntil, weekdays }
   }
-  return { from, until, input: numbers.input, cacheRead: numbers.cacheRead, cacheWrite: numbers.cacheWrite, output: numbers.output, currency, daily, zone }
+  let excludeDates
+  if (item.excludeDates !== undefined) {
+    if (!Array.isArray(item.excludeDates)) {
+      throw new TypeError(`usage-ledger: ${where}.excludeDates must be an array of "YYYY-MM-DD" dates`)
+    }
+    excludeDates = new Set()
+    for (const entry of item.excludeDates) {
+      const date = typeof entry === 'string' ? DATE_ONLY.exec(entry) : null
+      if (date === null) throw new TypeError(`usage-ledger: ${where}.excludeDates[] must be "YYYY-MM-DD"`)
+      const year = Number(date[1])
+      const month = Number(date[2]) - 1
+      const day = Number(date[3])
+      const wall = wallClock(instantOfDate(year, month, day, zone), zone)
+      if (wall.year !== year || wall.month !== month + 1 || wall.day !== day) {
+        throw new TypeError(`usage-ledger: ${where}.excludeDates[] "${entry}" is not a real date`)
+      }
+      excludeDates.add(entry)
+    }
+  }
+  return { from, until, input: numbers.input, cacheRead: numbers.cacheRead, cacheWrite: numbers.cacheWrite, output: numbers.output, currency, daily, excludeDates, zone }
 }
 
 /**
@@ -435,7 +481,13 @@ function periodFor(periods, at) {
   let winner
   for (const period of periods) {
     if (period.from > at || at >= period.until) continue
-    if (period.daily !== undefined && !inDailyWindow(period.daily, at, period.zone)) continue
+    const wall = wallClock(at, period.zone)
+    // A statutory holiday behaves like a weekend: every windowed period stays off.
+    if (period.excludeDates !== undefined && period.excludeDates.has(dateKey(wall))) continue
+    if (period.daily !== undefined) {
+      if (period.daily.weekdays !== undefined && !period.daily.weekdays.has(isoWeekday(wall))) continue
+      if (!inDailyWindow(period.daily, at, period.zone, wall)) continue
+    }
     if (winner === undefined) winner = period
     else if (period.daily !== undefined && winner.daily === undefined) winner = period
     else if (period.daily === undefined && winner.daily !== undefined) continue

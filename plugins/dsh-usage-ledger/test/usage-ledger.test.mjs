@@ -993,6 +993,37 @@ test('a bare date boundary is midnight in the configured timezone', () => {
   assert.equal(definition.wire.view(state).turns[0].cost.priceFrom, '2026-11-30T16:00:00.000Z')
 })
 
+test('a peak window can be limited to weekdays and skip statutory holidays', () => {
+  const ctx = fakeContext()
+  apply(ctx, {
+    path: join(tmpdir(), 'unused.jsonl'),
+    log: false,
+    timezone: 'Asia/Shanghai',
+    prices: {
+      [route]: [
+        period({ input: 1, output: 4 }),
+        period({ input: 2, output: 8, daily: { from: '09:00', until: '12:00', weekdays: [1, 2, 3, 4, 5] }, excludeDates: ['2026-12-28'] }),
+      ],
+    },
+  })
+  const definition = projectionOf(ctx)
+  const priceAt = (iso) => {
+    const at = Date.parse(iso)
+    const state = fold(definition, [
+      turnStart(1),
+      { type: 'assistant/message', time: at, data: { turn: 1, step: 1, usage: usage(1_000_000, 0), message: { source: { provider: 'local-proxy', model: 'deepseek-v4.1-flash' } } } },
+      turnEndAt(1, at),
+    ])
+    return definition.wire.view(state).turns[0].cost.amount
+  }
+  // 2026-12-25 is a Friday, 2026-12-26 a Saturday, 2026-12-28 a Monday (excluded).
+  assert.equal(priceAt('2026-12-25T02:00:00.000Z'), 2)
+  assert.equal(priceAt('2026-12-26T02:00:00.000Z'), 1)
+  assert.equal(priceAt('2026-12-28T02:00:00.000Z'), 1)
+  // Outside the window the plain entry applies even on a weekday.
+  assert.equal(priceAt('2026-12-25T04:00:00.000Z'), 1)
+})
+
 test('the ledger cache resets on truncation, rotation and same-size rewrites', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
   const ledger = join(dir, 'ledger.jsonl')
