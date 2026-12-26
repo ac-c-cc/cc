@@ -356,24 +356,27 @@ function periodFor(periods, at) {
  * @param prices - normalized price table.
  * @returns `{ amount, currency, priceFrom? }`, or null.
  */
-function costOf(routes, tokens, at, prices) {
+function costAt(routes, tokens, at, prices) {
   if (prices === undefined || routes.length !== 1 || at === null) return null
   const periods = prices.get(routes[0])
   if (periods === undefined) return null
   const period = periodFor(periods, at)
   if (period === undefined) return null
   const micro = (count, unit) => (count * unit) / 1_000_000
-  const amount = round6(
-    micro(tokens.uncachedInput, period.input) +
+  return {
+    amount: micro(tokens.uncachedInput, period.input) +
       micro(tokens.cacheRead, period.cacheRead) +
       micro(tokens.cacheWrite, period.cacheWrite) +
       micro(tokens.output, period.output),
-  )
-  return {
-    amount,
     currency: period.currency,
     ...(period.from > 0 ? { priceFrom: new Date(period.from).toISOString() } : {}),
   }
+}
+
+/** The same money rounded to the ledger's micro-unit precision. */
+function costOf(routes, tokens, at, prices) {
+  const cost = costAt(routes, tokens, at, prices)
+  return cost === null ? null : { ...cost, amount: round6(cost.amount) }
 }
 
 /**
@@ -422,7 +425,9 @@ function costOfTurn(row, prices) {
   let currency
   let priceFrom
   for (const step of steps) {
-    const cost = costOf(stepRoutes(step), step.tokens, step.at, prices)
+    // Sum the unrounded Step amounts and round once: a 100-Step Turn must not
+    // carry 100 rounding errors into the session total.
+    const cost = costAt(stepRoutes(step), step.tokens, step.at, prices)
     if (cost === null) return null
     if (currency !== undefined && cost.currency !== currency) return null
     currency = cost.currency
@@ -1046,6 +1051,16 @@ function sessionIdFromBackupName(name) {
 function snapshotShrank(previous, next) {
   if (typeof previous.eventCount === 'number' && typeof next.eventCount === 'number' && next.eventCount < previous.eventCount) return true
   if (typeof previous.sizeBytes === 'number' && typeof next.sizeBytes === 'number' && next.sizeBytes < previous.sizeBytes) return true
+  // A rewrite that replaces Turns without changing the event count (any deleter,
+  // not just dsh-session-tidy) still changes the byte size; appends change both.
+  if (
+    typeof previous.eventCount === 'number' &&
+    typeof next.eventCount === 'number' &&
+    next.eventCount === previous.eventCount &&
+    typeof previous.sizeBytes === 'number' &&
+    typeof next.sizeBytes === 'number' &&
+    next.sizeBytes !== previous.sizeBytes
+  ) return true
   return false
 }
 

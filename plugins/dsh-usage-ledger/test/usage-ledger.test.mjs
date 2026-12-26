@@ -9,7 +9,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFil
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { apply, createLedgerCache, name } from '../lib/index.js'
+import { apply, createLedgerCache, createTurnReconciler, name } from '../lib/index.js'
 
 /** Build a fake cordis context that records the session/event handler and the projection. */
 function fakeContext() {
@@ -869,6 +869,46 @@ test('the session reasoning total stays null once any turn omits it', () => {
     turnEnd(2),
   ], known)
   assert.equal(unknown.totals.reasoning, null)
+})
+
+test('a rewrite that keeps the event count still triggers reconciliation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-ledger-'))
+  const endedAt = Date.parse('2026-12-18T01:00:00.000Z')
+  const row = {
+    session: 'session-1',
+    at: '2026-12-18T01:00:00.000Z',
+    turn: 1,
+    routes: ['local-proxy/deepseek-v4.1-flash'],
+    tokens: { uncachedInput: 10, cacheRead: 0, cacheWrite: 0, output: 1, total: 11 },
+    endedAt,
+  }
+  let sizeBytes = 200
+  let events = [{ type: 'turn/end', time: endedAt }]
+  const ctx = {
+    get(key) {
+      if (key === 'sessionPersistence') {
+        return { async list() { return [{ header: { id: 'session-1' }, revision: 'r1', eventCount: 5, sizeBytes }] } }
+      }
+      if (key === 'sessionQuery') return { async readSession() { return { events } } }
+      return undefined
+    },
+  }
+  try {
+    const voided = new Map()
+    const reconciler = createTurnReconciler(ctx, { read: () => ({ rows: [row], skippedRows: 0 }) }, voided, join(dir, 'voided.json'), () => {})
+    // First pass only records the baseline observation.
+    await reconciler.refresh()
+    assert.equal(voided.size, 0)
+
+    // Another plugin rewrites the Session: same event count, different bytes,
+    // and the deleted Turn's `turn/end` is gone.
+    sizeBytes = 180
+    events = []
+    await reconciler.refresh()
+    assert.equal(voided.size, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('malformed price tables fail loudly instead of guessing', () => {

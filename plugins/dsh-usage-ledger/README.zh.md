@@ -49,7 +49,7 @@
 - **现存会话**按最近记账时间排序：每行显示标题（没有标题时退回短会话 id）、轮次、工作目录、最近时间、费用和 token 数；左侧展开箭头是 18px 描边 SVG（原来的文字小三角改为同尺寸容器），点开后可看该会话的 token 四桶与逐轮明细（每轮的时间、费用、路由、结束原因、耗时、缓存命中率、四桶）。
 - **已删除**栏汇总所有当前会话库中已不存在的会话消耗。整栏合计 token/费用，展开后按已删除会话分组，每个会话仍可继续展开到逐轮。判断标准是 `sessionQuery.listSessions()` 里是否还存在这个 id；会话删除后账本行不删除，所以变更推到页面后消耗自动归入这里。
 - 设置导航为「总账本」注册了单独的 `settings.section.icon`：一张带横线和两行金额的账本页，描边用 `currentColor`，跟随宿主亮/暗主题，不再回退成默认齿轮。
-- **单轮删除同步冲减**：当本地会话删除插件 `dsh-session-delete-local`（已并入原 tidy 单轮能力）删除同一会话中的某一轮时，本插件通过 `sessionPersistence.list()` 的 revision/eventCount/sizeBytes 变化，以及 `session-tidy-backups` 下新出现的备份，识别被改写的会话并只重读该会话日志；按 `turn/end` 时间戳与账本行的 `(session, at, turn, token.total)` 对账。日志中已不存在的轮次写入同目录的 `~/.dsh/usage/token-ledger.voided.json` 冲减边车，不再计入总费用、总 token 与总轮次；会话卡显示「已冲减 N 轮」，展开明细仍保留原记录并弱化为「已冲减」。原始 `token-ledger.jsonl` 不删除也不改写。整会话删除仍归「已删除」栏，不冲减；`dsh-rewind-plugin` 只追加 replace 标记、没有删除 `turn/end`，也不会被冲减。
+- **单轮删除同步冲减**：当本地会话删除插件 `dsh-session-delete-local`（已并入原 tidy 单轮能力）删除同一会话中的某一轮时，本插件通过 `sessionPersistence.list()` 的 revision/eventCount/sizeBytes 变化，以及 `session-tidy-backups` 下新出现的备份，识别被改写的会话并只重读该会话日志；按 `turn/end` 时间戳与账本行的 `(session, at, turn, token.total)` 对账。这套判定**不绑定某一个删除插件**：事件数变少、字节数变少，或事件数不变但字节数变化（等长改写）都会触发重读，任何按同样方式改写会话日志的插件都能被冲减。日志中已不存在的轮次写入同目录的 `~/.dsh/usage/token-ledger.voided.json` 冲减边车，不再计入总费用、总 token 与总轮次；会话卡显示「已冲减 N 轮」，展开明细仍保留原记录并弱化为「已冲减」。原始 `token-ledger.jsonl` 不删除也不改写。整会话删除仍归「已删除」栏，不冲减；`dsh-rewind-plugin` 只追加 replace 标记、没有删除 `turn/end`，也不会被冲减。
 - **刷新反馈**：手动点「刷新」时按钮文字从二字「刷新」变为三字「刷新中」，按钮宽度从 50px 平滑过渡到 62px；刷新期间带呼吸动画与按压/悬停/焦点反馈，结果至少可见 520ms 再落回「刷新」，不会因为接口只有几毫秒而看不到状态。`prefers-reduced-motion` 下会关闭动效。
 - 数据由 Host 的只读已认证路由 `GET /api/usage-ledger/ledger` 提供；它从 JSONL 重算，不写回日志，也不改会话。页面还在挂载期间订阅 `GET /api/usage-ledger/events`（SSE）：一轮成功写入 JSONL 后立即发送 `change` 失效通知，标题更新同样会通知；SSE 存续期间 Host 每 1.5 秒轻量比对一次现存会话 id，删除会话后发出通知，页面自动重读 `/ledger`。页面卸载即关闭 EventSource，不轮询；「刷新」按钮和窗口重新获得焦点仍作为手动兜底。
 - **标题快路径**：会话标题缓存在 `~/.dsh/usage/token-ledger.titles.json`（与账本同目录的派生索引，可删可重建，不是用量数据）。`/ledger` 只读缓存，缺失标题先显示短会话 id，不再等待 `readTitleSnapshots()` 回放整份会话日志；后台预热补齐后写回缓存、通过 SSE 发 `title` 失效通知，页面自动刷新成标题。实时 `session/title` 事件也会更新缓存；已缓存标题的已删除会话会保留名称。
@@ -90,6 +90,8 @@
 - 一轮结束时间落在任何档位之外（早于第一档）→ 该轮不计价，显示 `—`。
 - 一轮跨了多个路由（中途换过模型）→ 每个 Step 用自己路由的价目分别计价后相加；只有当某个 Step 的路由没配价目时整轮才显示 `—`，`routes` 里保留路由供事后对账。
 - 只配价格、不配 `currency` 时按 CNY 记；未知币种照样显示代码前缀。
+- 精度：逐 Step 用未舍入金额累加，整轮最后 `round6` 一次 —— 实测有单轮 114 个 Step 的会话，不会把上百次舍入误差带进合计。
+- 实测上游 `usage` 只报 token（`inputTokens`/`outputTokens`/`totalTokens`/`cacheReadTokens`），所以「真实金额」是一条**若上报则采信**的通道；日常仍按价目估算，代金券抵扣期尤其如此。
 - 价目写错（缺字段、负数、`until <= from`、日期解析不了、错键名）会在加载时报错，不会静默按 0 计。
 
 改完价目**重启应用**即生效（宿主配置在启动时组合）。
