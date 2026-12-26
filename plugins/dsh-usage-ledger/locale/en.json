@@ -1,5 +1,5 @@
 {
   "meta": {
-    "description": "A per-turn, per-step token cost ledger for DeepSeek Harness: off-peak periods and dated price tiers, provider-reported money preferred, a composer cost pill, and a live Settings General ledger with deleted-session and deleted-turn reconciliation."
+    "description": "A per-turn and per-step token cost ledger for DeepSeek Harness: prices peak/off-peak windows and dated price changes, prefers provider-reported money, shows the Session cost pill and turn details under the composer, and adds a General ledger to Settings with per-Session breakdowns, live push updates, deleted Sessions grouped under Deleted, and synced deductions when dsh-session-delete-local deletes a single turn."
   }
 }
