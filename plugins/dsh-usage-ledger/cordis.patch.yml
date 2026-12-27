@@ -1,6 +1,6 @@
 - insert:
     - id: usage-ledger
-      name: dsh-usage-ledger
+      name: dsh-usage-ledger-cc
       config:
         path: '~/.dsh/usage/token-ledger.jsonl'
         includeSubagents: true

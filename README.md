@@ -14,7 +14,14 @@ DeepSeek Harness（DSH）插件集合。
 
 各插件的版本、依赖、配置和测试方式见其 README 与 `package.json`。
 
-用量账本的独立发布仓库为 [`ac-c-cc/dsh-usage-ledger`](https://github.com/ac-c-cc/dsh-usage-ledger)。**公共 npm 上同名裸包是另一维护者的项目，不要用裸包名安装本插件。**
+用量账本的独立发布仓库为 [`ac-c-cc/dsh-usage-ledger-cc`](https://github.com/ac-c-cc/dsh-usage-ledger-cc)，一行安装：
+
+```sh
+dsh plugin --profile <name> add github:ac-c-cc/dsh-usage-ledger-cc
+```
+
+包名是 `dsh-usage-ledger-cc`：公共 npm 上的同名裸包 `dsh-usage-ledger` 属于另一维护者，不要按裸包名安装。
+
 
 ## 本地目录安装
 
