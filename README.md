@@ -42,7 +42,7 @@ DSH 的逐轮 / 逐 Step token 费用账本插件（v0.7.1）：
 - **底边栏**：输入框下方的「费用」胶囊显示本会话累计金额，点开是逐轮明细（金额、token、缓存命中率、价目日期、结束原因）；累计覆盖本会话全部已结算轮次，明细取最近 20 轮，多币种分列。
 - **设置 → 总账本**：账本页图标、按会话汇总全部历史消耗、逐会话展开到每一轮；已不存在的会话归入「已删除」栏。页面通过 SSE 实时接收新账本行/标题/会话列表变更并自动刷新，也可手动刷新。手动刷新时按钮切换为三字「刷新中」、宽度由 50px 平滑过渡到 62px，带呼吸动画、按压缩放和悬停/焦点反馈，结果至少展示 520ms 避免瞬间闪回。
 - **标题缓存与增量读取**：`~/.dsh/usage/token-ledger.titles.json` 是派生的会话标题索引；/ledger 不再同步回放所有会话日志取标题，冷缓存先显示短会话 id，后台补齐标题后经 SSE 刷新。`token-ledger.jsonl` 由 append-only 增量缓存读取（只解析新增字节，半行等待下次补齐，同一次请求里对账与报表复用快照）。
-- **计价与文件**：每轮结束向 `~/.dsh/usage/token-ledger.jsonl` 追加一行，记录 `steps`（每个 Step 的结算时间、路由、四桶用量，JSONL 为可读对象、投影状态为 6 元紧凑元组）和可选的 `real`（上游真实金额）。多 Step 轮次按每个 Step 自己的结算时刻与路由选档，支持 `daily` 峰谷窗口、带生效时间的调价档位；上游上报 `usage.cost`/`costAmount` 时优先采信并带 `provider: true`，否则按当前价目表估算，长轮次全程不提前舍入。改价后历史和底边栏都按当前表重新计价。
+- **计价与文件**：每轮结束向 `~/.dsh/usage/token-ledger.jsonl` 追加一行，记录 `steps`（每个 Step 的结算时间、路由、四桶用量，JSONL 为可读对象、投影状态为 6 元紧凑元组）和可选的 `real`（上游真实金额）。多 Step 轮次按每个 Step 自己的结算时刻与路由选档，支持 `daily` 峰谷窗口、带生效时间的调价档位；上游上报 `usage.cost`/`costAmount` 时优先采信并带 `provider: true`，否则按当前价目表估算，长轮次全程不提前舍入。金额**结算即冻结**：改价只影响新结算的轮次，历史金额不变；写入时未配价的 `cost: null` 用当前价目补算，需要整批重算时打开 `repriceHistory: true`。
 - **单轮删除冲减**：`dsh-session-delete-local`（已并入原 tidy 单轮能力）删除单轮后，按会话日志中仍存在的 `turn/end` 时间戳对账；被删除的轮次从总费用/token/总轮次扣除，原记录保留并以「已冲减」标注。整会话删除仍归「已删除」栏；`dsh-rewind-plugin` 的回退不冲减。
 - **配置**：profile 的 `cordis.patch.yml` 可覆盖 `prices`、`path`、`includeSubagents` 等配置。
 - **独立仓库**：[`ac-c-cc/dsh-usage-ledger`](https://github.com/ac-c-cc/dsh-usage-ledger)（v0.7.1，`engines.dsh: >=0.2.2-rc.5`）。本仓库的 `plugins/dsh-usage-ledger` 是 profile `link` 用的安装副本，代码/测试/locale 由 `npm run sync:cc` 镜像；版本号、`keywords`、`scripts` 两份各自维护，改动后跑 `npm run check:cc` 校验。
