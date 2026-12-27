@@ -11,7 +11,13 @@
 
 ## 安装与配置
 
-本插件尚未加入市场，通过 DSH 的 **插件 → 添加插件** 添加插件目录绝对路径。沿用 CLI 的 `plugin ... add` 方式时，`add` 参数同样使用目录绝对路径，而不是仅传市场包名；插件结构和 `cordis.patch.yml` 不需要改变。
+本插件尚未加入市场，通过 DSH 的 **插件 → 添加插件** 添加插件目录绝对路径，或执行：
+
+```sh
+dsh plugin --profile <name> add <插件目录的绝对路径>
+```
+
+这里的参数是本地目录，不是市场包名；插件结构和 `cordis.patch.yml` 不需要改变。该方式已在 DSH `0.4.0-rc.1` 的隔离 profile 中实测，并通过组合配置检查。
 
 默认配置见 [cordis.patch.yml](cordis.patch.yml)：服务地址为 `http://127.0.0.1:8765/v2/recall`，Token 环境变量为 `FUNCTION_BRIDGE_TOKEN`，默认检索 `workbuddy` 与 `trae`。`redact` 默认关闭，需要时可开启。
 

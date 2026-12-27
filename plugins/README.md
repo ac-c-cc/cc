@@ -8,4 +8,4 @@
 | [`dsh-shell-router`](dsh-shell-router/README.md) | `bash` 方言路由、历史成功率学习、失败翻译降级与 `shell_routes` 诊断 |
 | [`dsh-bridge-recall`](dsh-bridge-recall/README.md) | `bridge_recall` 按需只读召回、Token 认证、结果限长与错误降级 |
 
-每个插件都有独立 `package.json`、`README.md` 和 `cordis.patch.yml`。版本以 `package.json` 为准。
+每个插件都有独立 `package.json`、`README.md` 和 `cordis.patch.yml`。版本以 `package.json` 为准；通用本地目录安装方式见[根 README](../README.md#本地目录安装)。

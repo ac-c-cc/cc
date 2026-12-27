@@ -4,6 +4,8 @@ DeepSeek Harness 的逐轮 / 逐 Step token 费用账本。
 
 [独立发布仓库](https://github.com/ac-c-cc/dsh-usage-ledger) · [完整中文说明](README.zh.md) · [包信息](package.json)
 
+> 公共 npm 上的 `dsh-usage-ledger` 裸包名当前属于另一维护者的项目，不是本插件。请使用独立仓库提供的目录或发布物安装方式，不要直接按该裸包名安装。
+
 ## 功能
 
 - **本会话费用**：底边栏显示累计金额，展开查看逐轮费用、token、缓存命中率、价目日期与结束原因。

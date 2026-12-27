@@ -10,7 +10,13 @@
 
 ## 安装
 
-通过 DSH 侧栏 **插件 → 添加插件** 粘贴本插件目录的绝对路径，或把该路径传给现有 CLI 的 `plugin ... add` 参数。对外市场安装与发布说明以[独立仓库](https://github.com/ac-c-cc/dsh-usage-ledger)为准。
+通过 DSH 侧栏 **插件 → 添加插件** 粘贴本插件目录的绝对路径，或执行：
+
+```sh
+dsh plugin --profile <name> add <插件目录的绝对路径>
+```
+
+对外安装与发布说明以[独立仓库](https://github.com/ac-c-cc/dsh-usage-ledger)为准。**公共 npm 上的 `dsh-usage-ledger` 裸包名属于另一维护者的项目，不是本插件，不要直接按该裸包名安装。**
 
 修改客户端或宿主代码后，可在插件页重新启用以重新组包；未生效时重启应用。若安装为 `link:` 依赖，移动目录后需要重新添加新路径。
 
