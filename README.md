@@ -20,9 +20,6 @@ DeepSeek Harness（DSH）插件集合。
 dsh plugin --profile <name> add github:ac-c-cc/dsh-usage-ledger-cc
 ```
 
-包名是 `dsh-usage-ledger-cc`：公共 npm 上的同名裸包 `dsh-usage-ledger` 属于另一维护者，不要按裸包名安装。
-
-
 ## 本地目录安装
 
 这些目录都声明了 `dsh.bundle`，可直接作为组合包安装：

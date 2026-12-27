@@ -4,8 +4,6 @@ DeepSeek Harness 的逐轮 / 逐 Step token 费用账本。
 
 [独立发布仓库](https://github.com/ac-c-cc/dsh-usage-ledger-cc) · [完整中文说明](README.zh.md) · [包信息](package.json)
 
-> 包名是 `dsh-usage-ledger-cc`；公共 npm 上的裸包名 `dsh-usage-ledger` 属于另一维护者，不是本插件，不要按裸包名安装。
-
 ## 安装
 
 一行装好（DSH 直接从 GitHub 拉取，不必先 clone）：

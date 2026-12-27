@@ -22,7 +22,7 @@ dsh plugin --profile <name> add github:ac-c-cc/dsh-usage-ledger-cc
 dsh plugin --profile <name> add <插件目录的绝对路径>
 ```
 
-对外安装与发布说明以[独立仓库](https://github.com/ac-c-cc/dsh-usage-ledger-cc)为准。**本插件包名是 `dsh-usage-ledger-cc`；公共 npm 上的裸包名 `dsh-usage-ledger` 属于另一维护者的项目，不是本插件，不要按裸包名安装。** 从旧包名升级时，先在 profile 里 `remove` 旧挂载，再按新包名 `add`。
+对外安装与发布说明以[独立仓库](https://github.com/ac-c-cc/dsh-usage-ledger-cc)为准。从旧包名升级时，先在 profile 里 `remove` 旧挂载，再按新包名 `add`。
 
 修改客户端或宿主代码后，可在插件页重新启用以重新组包；未生效时重启应用。若安装为 `link:` 依赖，移动目录后需要重新添加新路径。
 
