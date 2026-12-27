@@ -10,18 +10,9 @@
 
 ## 安装
 
-本机 `desktop` profile 已经装好并启用（依赖为 `link:E:/cc/plugins/dsh-usage-ledger`）。改动 `client.js` 或宿主代码后，可以在插件页重新启用一次让它重组；未生效时重启应用。
+通过 DSH 侧栏 **插件 → 添加插件** 粘贴本插件目录的绝对路径，或把该路径传给现有 CLI 的 `plugin ... add` 参数。对外市场安装与发布说明以[独立仓库](https://github.com/ac-c-cc/dsh-usage-ledger)为准。
 
-其他 profile，或需要重装时，用 CLI：
-
-```powershell
-& 'E:\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd' plugin --profile <name> add 'E:\cc\plugins\dsh-usage-ledger'
-```
-
-也可以用界面：侧栏 **插件** → **添加插件** → 粘贴上面的绝对路径。
-
-> `dsh --profile desktop --dump-config` 会被应用拒绝（profile 由 Electron 独占管理），但 `dsh plugin --profile desktop add/remove` 是可用的。
-> 安装用的是 `link:` 依赖，**不要删除或移动** `E:\cc\plugins\dsh-usage-ledger`，否则应用启动时解析不到这个组合包。要换位置就先 `remove` 再在新位置 `add`。
+修改客户端或宿主代码后，可在插件页重新启用以重新组包；未生效时重启应用。若安装为 `link:` 依赖，移动目录后需要重新添加新路径。
 
 ## 底边栏 UI
 
@@ -36,7 +27,7 @@
 - 顶部：`本会话费用` + 合计（合计覆盖本会话**全部**已结算轮次，不只面板里那 20 行；用了多个币种时按币种分别列出，如 `¥1.2 + $0.3`，不会把不同币种加成一个数）；下面一行是本会话的 token 四桶。
 - 列表：**最近 20 轮**明细，新的在上。每行左边是 `第 N 轮 · ¥0.0035`，右边是 `31.6k tok · 缓存 92% · 价目 2026-10-01 · completed`。
 - 金额最多显示到 6 位小数（和后端精度一致）：`0.00347` 显示 `¥0.0035`，`0.000036` 显示 `¥0.000036`，不会被四舍五入成一个假的 0。
-- 没配价目、或者这一轮跨了多个模型时，那一行显示 `—`，面板底部会写清「N 轮未计价」；**不猜、不拿别的模型单价代替**。
+- 没配价目、某个 Step 的路由缺少价目，或这一轮数据结构损坏时，对应行显示 `—`，面板底部会写清未计价数量；**不猜、不拿别的模型单价代替**。多路由轮次会在各 Step 价目齐全时正常合计。
 - Escape 或点面板外关闭；`aria-haspopup="dialog"` / `aria-expanded` / `role="dialog"` 都在。
 
 数据不走客户端折算：Host 侧注册一个客户端可见的会话投影 `usageLedger`（`stateVersion: 5`），投影状态里只有 token 与计价所需的输入，每个 Step 只保留计价必须字段，状态里写成定价元组 `[结算时刻, 路由下标, 未缓存输入, 缓存命中, 缓存写入, 输出]`（reasoning 与单步 total 留在轮级），JSONL 里写成 `{ at, route, tokens }` 便于 `jq`。**费用在每轮结束时算一次并冻结**：之后改价目只影响新结算的轮次，历史金额不会变；只有写入时还没配价目的轮次（`cost: null`）才会用当前价目补算。想把历史整批重算，显式打开 `repriceHistory: true`。视图给客户端的是「按币种汇总的会话合计 + 最近 20 轮明细」，合计覆盖本会话全部已结算轮次，明细只是最近 20 行。
@@ -51,10 +42,10 @@
 - 设置导航为「总账本」注册了单独的 `settings.section.icon`：一张带横线和两行金额的账本页，描边用 `currentColor`，跟随宿主亮/暗主题，不再回退成默认齿轮。
 - **单轮删除同步冲减**：当本地会话删除插件 `dsh-session-delete-local`（已并入原 tidy 单轮能力）删除同一会话中的某一轮时，本插件通过 `sessionPersistence.list()` 的 revision/eventCount/sizeBytes 变化，以及 `session-tidy-backups` 下新出现的备份，识别被改写的会话并只重读该会话日志；按 `turn/end` 时间戳与账本行的 `(session, at, turn, token.total)` 对账。这套判定**不绑定某一个删除插件**：事件数变少、字节数变少，或事件数不变但字节数变化（等长改写）都会触发重读，任何按同样方式改写会话日志的插件都能被冲减。日志中已不存在的轮次写入同目录的 `~/.dsh/usage/token-ledger.voided.json` 冲减边车，不再计入总费用、总 token 与总轮次；会话卡显示「已冲减 N 轮」，展开明细仍保留原记录并弱化为「已冲减」。原始 `token-ledger.jsonl` 不删除也不改写。整会话删除仍归「已删除」栏，不冲减；`dsh-rewind-plugin` 只追加 replace 标记、没有删除 `turn/end`，也不会被冲减。
 - **刷新反馈**：手动点「刷新」时按钮文字从二字「刷新」变为三字「刷新中」，按钮宽度从 50px 平滑过渡到 62px；刷新期间带呼吸动画与按压/悬停/焦点反馈，结果至少可见 520ms 再落回「刷新」，不会因为接口只有几毫秒而看不到状态。`prefers-reduced-motion` 下会关闭动效。
-- 数据由 Host 的只读已认证路由 `GET /api/usage-ledger/ledger` 提供；它从 JSONL 重算，不写回日志，也不改会话。页面还在挂载期间订阅 `GET /api/usage-ledger/events`（SSE）：一轮成功写入 JSONL 后立即发送 `change` 失效通知，标题更新同样会通知；SSE 存续期间 Host 每 1.5 秒轻量比对一次现存会话 id，删除会话后发出通知，页面自动重读 `/ledger`。页面卸载即关闭 EventSource，不轮询；「刷新」按钮和窗口重新获得焦点仍作为手动兜底。
+- 数据由 Host 的只读已认证路由 `GET /api/usage-ledger/ledger` 提供；它读取 JSONL 聚合，并按冻结、补算或显式重算规则返回金额，不写回日志，也不改会话。页面还在挂载期间订阅 `GET /api/usage-ledger/events`（SSE）：一轮成功写入 JSONL 后立即发送 `change` 失效通知，标题更新同样会通知；SSE 存续期间 Host 每 1.5 秒轻量比对一次现存会话 id，删除会话后发出通知，页面自动重读 `/ledger`。页面卸载即关闭 EventSource，不轮询；「刷新」按钮和窗口重新获得焦点仍作为手动兜底。
 - **标题快路径**：会话标题缓存在 `~/.dsh/usage/token-ledger.titles.json`（与账本同目录的派生索引，可删可重建，不是用量数据）。`/ledger` 只读缓存，缺失标题先显示短会话 id，不再等待 `readTitleSnapshots()` 回放整份会话日志；后台预热补齐后写回缓存、通过 SSE 发 `title` 失效通知，页面自动刷新成标题。实时 `session/title` 事件也会更新缓存；已缓存标题的已删除会话会保留名称。
 
-> 已删除会话的标题无法从被删除的会话日志里恢复，所以已删除列表用短会话 id + 原记账时间/目录/轮次标识；现存会话会用 `readTitleSnapshots()` 取当前标题。
+> 已删除会话优先使用标题缓存中的名称；缓存没有标题时，无法再从已删除的会话日志恢复，会用短会话 id 加原记账时间、目录和轮次标识。现存会话会用 `readTitleSnapshots()` 取当前标题。
 
 ## 价目与费用（价格波动）
 
@@ -108,7 +99,7 @@
 默认写入 `~/.dsh/usage/token-ledger.jsonl`（即 `C:\Users\<你>\.dsh\usage\token-ledger.jsonl`），目录会自动创建。真实样例：
 
 ```json
-{"at":"2026-10-21T09:11:45.352Z","session":"session-7bfcbc46-6c65-4644-b129-de29305326e0","cwd":"E:\\cc","origin":null,"turn":1,"reason":"completed","routes":["local-proxy/deepseek-v4.1-flash-1017"],"tokens":{"uncachedInput":4980,"cacheRead":5120,"cacheWrite":0,"output":54,"reasoning":null,"total":10154},"steps":[{"at":"2026-10-21T09:11:43.100Z","route":"local-proxy/deepseek-v4.1-flash-1017","tokens":{"uncachedInput":4980,"cacheRead":5120,"cacheWrite":0,"output":54}}],"cost":{"amount":0.0037,"currency":"CNY","priceFrom":"2026-10-01T00:00:00.000Z"},"durationMs":2309}
+{"at":"2026-10-21T09:11:45.352Z","session":"session-7bfcbc46-6c65-4644-b129-de29305326e0","cwd":"E:\\workspace\\project","origin":null,"turn":1,"reason":"completed","routes":["local-proxy/deepseek-v4.1-flash-1017"],"tokens":{"uncachedInput":4980,"cacheRead":5120,"cacheWrite":0,"output":54,"reasoning":null,"total":10154},"steps":[{"at":"2026-10-21T09:11:43.100Z","route":"local-proxy/deepseek-v4.1-flash-1017","tokens":{"uncachedInput":4980,"cacheRead":5120,"cacheWrite":0,"output":54}}],"cost":{"amount":0.0037,"currency":"CNY","priceFrom":"2026-10-01T00:00:00.000Z"},"durationMs":2309}
 ```
 
 | 字段 | 含义 |

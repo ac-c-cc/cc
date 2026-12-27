@@ -29,7 +29,7 @@
 
 ## 兼容与测试
 
-避免引用旧 `dsh-session-tidy` 插件；桌面 profile 只安装并链接本目录。客户端只使用宿主 `react`，不引入 npm 客户端依赖；宿主文件使用 Node 内置 `zlib` 的 zstd 能力。
+避免与旧 `dsh-session-tidy` 插件同时启用。客户端只使用宿主 `react`，不引入 npm 客户端依赖；宿主文件使用 Node 内置 `zlib` 的 zstd 能力。
 
 ```powershell
 $env:ELECTRON_RUN_AS_NODE='1'; & $env:DSH_NODE_EXECUTABLE --test host/log.test.mjs

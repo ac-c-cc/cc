@@ -68,11 +68,9 @@ stdout:
 
 ## 安装
 
-```powershell
-dsh plugin --profile desktop add E:\cc\workspace-scripts\dsh-shell-router
-```
+通过 DSH 侧栏 **插件 → 添加插件** 粘贴本插件目录的绝对路径，或把该路径传给现有 CLI 的 `plugin ... add` 参数。
 
-重启应用生效。装了之后模型多出 `bash` 与 `shell_routes` 两个工具；原生 `pwsh` 工具不受影响。
+重启应用生效。安装后模型多出 `bash` 与 `shell_routes` 两个工具，原生 `pwsh` 工具不受影响。
 
 ## 前台执行、超时与取消
 

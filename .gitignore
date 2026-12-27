@@ -3,6 +3,14 @@ node_modules/
 .pnpm-store/
 *.log
 
+# 工作区、上传材料与代理元数据（仅本机）
+docs/
+scripts/
+logs/
+.agents/
+.uploads/
+.agent-autopush.json
+
 # 临时文件
 tmp*
 *.tmp
