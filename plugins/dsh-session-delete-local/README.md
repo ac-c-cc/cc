@@ -2,6 +2,12 @@
 
 > 本地合一插件：基于 `@hualiong/dsh-session-delete@0.4.4`（MIT）的精简回收站版，并整合 `dsh-session-tidy`（作者：大肥鲸，MIT）的单轮删除能力。一个插件负责整会话删除与单轮删除，不再需要同时安装 `dsh-session-tidy`。
 
+## 本地安装
+
+通过 DSH 的 **插件 → 添加插件** 添加本目录绝对路径；本机路径为 `E:\cc\plugins\dsh-session-delete-local`。桌面 profile 只安装并链接本目录，不要同时启用旧 `dsh-session-tidy`。
+
+本插件无额外配置项。安装为 `link:` 依赖后不要直接移动目录；需要换位置时先移除原安装，再从新位置添加。
+
 ## 功能
 
 - **删除会话**：侧栏会话行 `…` → 「删除会话」，确认后先停止该会话及子代理的运行中任务，再把会话日志、投影缓存、工作区记账与 pin 移入 `$DSH_HOME/session-trash/` 回收站，可在「设置 → 回收站」恢复或彻底删除。
@@ -31,6 +37,16 @@
 
 避免引用旧 `dsh-session-tidy` 插件；桌面 profile 只安装并链接本目录。客户端只使用宿主 `react`，不引入 npm 客户端依赖；宿主文件使用 Node 内置 `zlib` 的 zstd 能力。
 
+本机宿主测试：
+
 ```powershell
 $env:ELECTRON_RUN_AS_NODE='1'; & $env:DSH_NODE_EXECUTABLE --test host/log.test.mjs
 ```
+
+具备 Node zstd 支持的开发环境也可直接运行：
+
+```powershell
+node --test host/log.test.mjs
+```
+
+缺少私有 `.refs/test-data/sample.jsonl.zstd` 时，真实样本用例会明确跳过，合成日志回归用例仍会执行；不要把跳过误记为真实样本验证通过。
