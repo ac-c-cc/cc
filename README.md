@@ -37,7 +37,7 @@
 
 ## 用量与费用：`plugins/dsh-usage-ledger`
 
-DSH 的逐轮费用账本插件（v0.7.0）：
+DSH 的逐轮 / 逐 Step token 费用账本插件（v0.7.1）：
 
 - **底边栏**：输入框下方的「费用」胶囊显示本会话累计金额，点开是逐轮明细（金额、token、缓存命中率、价目日期、结束原因）；累计覆盖本会话全部已结算轮次，明细取最近 20 轮，多币种分列。
 - **设置 → 总账本**：账本页图标、按会话汇总全部历史消耗、逐会话展开到每一轮；已不存在的会话归入「已删除」栏。页面通过 SSE 实时接收新账本行/标题/会话列表变更并自动刷新，也可手动刷新。手动刷新时按钮切换为三字「刷新中」、宽度由 50px 平滑过渡到 62px，带呼吸动画、按压缩放和悬停/焦点反馈，结果至少展示 520ms 避免瞬间闪回。
@@ -45,6 +45,7 @@ DSH 的逐轮费用账本插件（v0.7.0）：
 - **计价与文件**：每轮结束向 `~/.dsh/usage/token-ledger.jsonl` 追加一行，记录 `steps`（每个 Step 的结算时间、路由、四桶用量，JSONL 为可读对象、投影状态为 6 元紧凑元组）和可选的 `real`（上游真实金额）。多 Step 轮次按每个 Step 自己的结算时刻与路由选档，支持 `daily` 峰谷窗口、带生效时间的调价档位；上游上报 `usage.cost`/`costAmount` 时优先采信并带 `provider: true`，否则按当前价目表估算，长轮次全程不提前舍入。改价后历史和底边栏都按当前表重新计价。
 - **单轮删除冲减**：`dsh-session-delete-local`（已并入原 tidy 单轮能力）删除单轮后，按会话日志中仍存在的 `turn/end` 时间戳对账；被删除的轮次从总费用/token/总轮次扣除，原记录保留并以「已冲减」标注。整会话删除仍归「已删除」栏；`dsh-rewind-plugin` 的回退不冲减。
 - **配置**：profile 的 `cordis.patch.yml` 可覆盖 `prices`、`path`、`includeSubagents` 等配置。
+- **独立仓库**：[`ac-c-cc/dsh-usage-ledger`](https://github.com/ac-c-cc/dsh-usage-ledger)（v0.7.1，`engines.dsh: >=0.2.2-rc.5`）。本仓库的 `plugins/dsh-usage-ledger` 是 profile `link` 用的安装副本，代码/测试/locale 由 `npm run sync:cc` 镜像；版本号、`keywords`、`scripts` 两份各自维护，改动后跑 `npm run check:cc` 校验。
 
 ```powershell
 dsh plugin --profile desktop add E:\cc\plugins\dsh-usage-ledger
@@ -52,7 +53,7 @@ cd plugins/dsh-usage-ledger
 node --test test/usage-ledger.test.mjs test/client.test.mjs test/report.test.mjs
 ```
 
-67 项测试：账本事件折叠/多步求和/重试替换/坏数据拒绝、投影状态与缓存、分档/峰谷/逐 Step 计价与改价重算、多路由 Step、长轮次一次舍入、上游真实金额优先、紧凑元组与 JSONL `steps` 可读格式、JSONL 增量读取与等长改写检测、总账本聚合与已删除归档、标题缓存冷热路径、SSE 变更推送、客户端底边栏与总账本视图/图标/箭头，刷新按钮三字状态、宽度过渡与动效，以及单轮删除后的同步冲减、审计保留、边车存储与 SSE 通知。
+75 项测试：账本事件折叠/多步求和/重试替换/坏数据拒绝、投影状态与缓存、分档/峰谷/逐 Step 计价与改价重算、多路由 Step、长轮次一次舍入、上游真实金额优先、紧凑元组与 JSONL `steps` 可读格式、JSONL 增量读取与等长改写检测、总账本聚合与已删除归档、标题缓存冷热路径、SSE 变更推送、客户端底边栏与总账本视图/图标/箭头，刷新按钮三字状态、宽度过渡与动效，以及单轮删除后的同步冲减、审计保留、边车存储与 SSE 通知。
 
 ### 计价配置示例（profile 的 `cordis.patch.yml`）
 
