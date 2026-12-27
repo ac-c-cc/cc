@@ -1156,6 +1156,7 @@ test('a rewrite that keeps the event count still triggers reconciliation', async
 test('the official price page parses into the flash peak and off-peak numbers', async () => {
   const { parseOfficialPrices } = await import('../lib/official-prices.js')
   const markdown = [
+    '| 模型 | 模型 | 模型 | deepseek-flash(1) | deepseek-v4-pro |',
     '| 价格(2) | 百万tokens输入 / （缓存命中） | 空闲时段 | 0.02元 | 0.15元 |',
     '| 价格(2) | 百万tokens输入 / （缓存命中） | 高峰时段 | 0.04元 | 0.30元 |',
     '| 价格(2) | 百万tokens输入 / （缓存未命中） | 空闲时段 | 1元 | 4.5元 |',
@@ -1171,6 +1172,104 @@ test('the official price page parses into the flash peak and off-peak numbers', 
   assert.deepEqual(parsed.prices.offPeak, { cacheRead: 0.02, input: 1, output: 4 })
   assert.deepEqual(parsed.prices.peak, { cacheRead: 0.04, input: 2, output: 8 })
   assert.match(parsed.window, /周一至周五/u)
+  assert.deepEqual(parsed.windows, [{ from: 540, until: 720 }])
+  assert.deepEqual(parsed.weekdays, [1, 2, 3, 4, 5])
+})
+
+const OFFICIAL_FIXTURE = [
+  '| 模型 | 模型 | 模型 | deepseek-flash(1) | deepseek-v4-pro |',
+  '| 价格(2) | 百万tokens输入 / （缓存命中） | 空闲时段 | 0.02元 | 0.15元 |',
+  '| 价格(2) | 百万tokens输入 / （缓存命中） | 高峰时段 | 0.04元 | 0.30元 |',
+  '| 价格(2) | 百万tokens输入 / （缓存未命中） | 空闲时段 | 1元 | 4.5元 |',
+  '| 价格(2) | 百万tokens输入 / （缓存未命中） | 高峰时段 | 2元 | 9.0元 |',
+  '| 价格(2) | 百万tokens输出 | 空闲时段 | 4元 | 13.5元 |',
+  '| 价格(2) | 百万tokens输出 | 高峰时段 | 8元 | 27.0元 |',
+  '',
+  '(2) 空闲时段价格为高峰时段价格的一半。北京时间周一至周五（不含中国法定节假日）9:00 - 12:00、14:00 - 18:00 为高峰时段；其余时段，包括周末及中国法定节假日全天均为空闲时段。',
+].join('\n')
+
+/** The period shape the plugin itself accepts, defaulted to the official prices. */
+function officialPeriod(overrides = {}) {
+  return { input: 1, cacheRead: 0.02, cacheWrite: 0, output: 4, ...overrides }
+}
+
+function peakPeriod(from, until, overrides = {}) {
+  return officialPeriod({ input: 2, cacheRead: 0.04, output: 8, daily: { from, until, weekdays: [1, 2, 3, 4, 5] }, ...overrides })
+}
+
+test('a config that mirrors the published peak windows audits clean', async () => {
+  const { auditRoutePeriods, parseOfficialPrices } = await import('../lib/official-prices.js')
+  const official = parseOfficialPrices(OFFICIAL_FIXTURE)
+  assert.deepEqual(official.windows, [
+    { from: 540, until: 720 },
+    { from: 840, until: 1080 },
+  ])
+  const periods = [officialPeriod(), peakPeriod('09:00', '12:00'), peakPeriod('14:00', '18:00')]
+  assert.deepEqual(auditRoutePeriods(periods, official), [])
+})
+
+test('a config that treats the off-peak window as peak is reported, not accepted', async () => {
+  const { auditRoutePeriods, parseOfficialPrices } = await import('../lib/official-prices.js')
+  const official = parseOfficialPrices(OFFICIAL_FIXTURE)
+  // The inverted shape: peak price as the all-day fallback, a cheap `daily` window.
+  const periods = [
+    officialPeriod({ input: 2, cacheRead: 0.04, output: 8 }),
+    officialPeriod({ daily: { from: '00:30', until: '08:30' } }),
+  ]
+  const problems = auditRoutePeriods(periods, official)
+  assert.ok(problems.some((problem) => problem.includes('兜底档应为官方空闲价')), problems.join('\n'))
+  assert.ok(problems.some((problem) => problem.includes('高峰窗口应覆盖 09:00–12:00、14:00–18:00')), problems.join('\n'))
+})
+
+test('a peak window that covers only half the published hours is flagged', async () => {
+  const { auditRoutePeriods, parseOfficialPrices } = await import('../lib/official-prices.js')
+  const official = parseOfficialPrices(OFFICIAL_FIXTURE)
+  const problems = auditRoutePeriods([officialPeriod(), peakPeriod('09:00', '12:00')], official)
+  assert.ok(problems.some((problem) => problem.includes('14:00–18:00')), problems.join('\n'))
+})
+
+test('a peak period without weekdays or with a foreign currency is flagged', async () => {
+  const { auditRoutePeriods, parseOfficialPrices } = await import('../lib/official-prices.js')
+  const official = parseOfficialPrices(OFFICIAL_FIXTURE)
+  const periods = [
+    officialPeriod(),
+    peakPeriod('09:00', '12:00', { daily: { from: '09:00', until: '12:00' }, currency: 'USD' }),
+    peakPeriod('14:00', '18:00'),
+  ]
+  const problems = auditRoutePeriods(periods, official)
+  assert.ok(problems.some((problem) => problem.includes('weekdays 应为 1,2,3,4,5')), problems.join('\n'))
+  assert.ok(problems.some((problem) => problem.includes('币种应为 CNY')), problems.join('\n'))
+})
+
+test('a config without a fallback period cannot cover the non-peak hours and is flagged', async () => {
+  const { auditRoutePeriods, parseOfficialPrices } = await import('../lib/official-prices.js')
+  const official = parseOfficialPrices(OFFICIAL_FIXTURE)
+  const problems = auditRoutePeriods([peakPeriod('09:00', '12:00'), peakPeriod('14:00', '18:00')], official)
+  assert.ok(problems.some((problem) => problem.includes('兜底档（不带 daily）应恰好 1 条')), problems.join('\n'))
+})
+
+test('a page without the model header is rejected instead of parsed by column position', async () => {
+  const { parseOfficialPrices } = await import('../lib/official-prices.js')
+  const markdown = OFFICIAL_FIXTURE.split('\n')
+    .filter((line) => !line.includes('deepseek-flash'))
+    .join('\n')
+  const parsed = parseOfficialPrices(markdown)
+  assert.equal(parsed.complete, false)
+  assert.equal(parsed.reason, 'missing-model-column')
+  assert.deepEqual(parsed.prices.peak, {})
+})
+
+test('an inserted table column does not shift the numbers', async () => {
+  const { parseOfficialPrices } = await import('../lib/official-prices.js')
+  const shifted = OFFICIAL_FIXTURE.split('\n').map((line) => {
+    if (!line.startsWith('|')) return line
+    const cells = line.split('|')
+    cells.splice(2, 0, ' 新增列 ')
+    return cells.join('|')
+  }).join('\n')
+  const parsed = parseOfficialPrices(shifted)
+  assert.equal(parsed.complete, true)
+  assert.deepEqual(parsed.prices.peak, { cacheRead: 0.04, input: 2, output: 8 })
 })
 
 test('malformed price tables fail loudly instead of guessing', () => {
