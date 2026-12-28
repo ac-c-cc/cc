@@ -14,12 +14,6 @@ DeepSeek Harness（DSH）插件集合。
 
 各插件的版本、依赖、配置和测试方式见其 README 与 `package.json`。
 
-用量账本的独立发布仓库为 [`ac-c-cc/dsh-token-ledger`](https://github.com/ac-c-cc/dsh-token-ledger)，一行安装：
-
-```sh
-dsh plugin --profile <name> add github:ac-c-cc/dsh-token-ledger
-```
-
 ## 本地目录安装
 
 这些目录都声明了 `dsh.bundle`，可直接作为组合包安装：
