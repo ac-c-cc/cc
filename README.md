@@ -6,7 +6,7 @@ DeepSeek Harness（DSH）插件集合。
 
 | 区域 | 插件 | 能力 |
 |---|---|---|
-| 用量与费用 | [`dsh-token-ledger`](plugins/dsh-usage-ledger/README.md) | 逐轮 / 逐 Step token 费用账本、峰谷与调价计价、本会话费用面板、总账本、SSE 更新及删除冲减 |
+| 用量与费用 | [`dsh-usage-ledger`](plugins/dsh-usage-ledger/README.md) | 逐轮 / 逐 Step token 费用账本、峰谷与调价计价、本会话费用面板、总账本、SSE 更新及删除冲减 |
 | 会话管理 | [`dsh-session-delete-local`](plugins/dsh-session-delete-local/README.md) | 整会话回收站删除与恢复；已完成单轮删除、事件引用重映射、备份校验及原位视图同步 |
 | 模型兼容 | [`dsh-effort-shim`](plugins/dsh-effort-shim/README.md) | 将模型不支持的推理强度转换为声明档位，避免恢复会话或请求上游时报错 |
 | Shell 执行 | [`dsh-shell-router`](plugins/dsh-shell-router/README.md) | Git Bash / PowerShell 方言识别、路由排名、失败降级、执行遥测及路由诊断 |

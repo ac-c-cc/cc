@@ -2,7 +2,7 @@
 
 | 插件 | 能力 |
 |---|---|
-| [`dsh-token-ledger`](dsh-usage-ledger/README.md) | 逐 Step / 峰谷计价、真实金额优先、费用面板、总账本、增量读取、SSE 与单轮删除冲减 |
+| [`dsh-usage-ledger`](dsh-usage-ledger/README.md) | 逐 Step / 峰谷计价、真实金额优先、费用面板、总账本、增量读取、SSE 与单轮删除冲减 |
 | [`dsh-session-delete-local`](dsh-session-delete-local/README.md) | 会话回收站、单轮删除、事件引用重映射、原子改写、原位 resync 与滚动位置恢复 |
 | [`dsh-effort-shim`](dsh-effort-shim/README.md) | 不支持的 reasoning effort 自动降级，保留其他请求参数并在卸载时恢复适配器 |
 | [`dsh-shell-router`](dsh-shell-router/README.md) | `bash` 方言路由、历史成功率学习、失败翻译降级与 `shell_routes` 诊断 |

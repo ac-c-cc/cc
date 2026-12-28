@@ -1,15 +1,15 @@
-# dsh-token-ledger
+# dsh-usage-ledger
 
 DeepSeek Harness 的逐轮 / 逐 Step token 费用账本。
 
-[独立发布仓库](https://github.com/ac-c-cc/dsh-token-ledger) · [完整中文说明](README.zh.md) · [包信息](package.json)
+[独立发布仓库](https://github.com/ac-c-cc/dsh-usage-ledger) · [完整中文说明](README.zh.md) · [包信息](package.json)
 
 ## 安装
 
 一行装好（DSH 直接从 GitHub 拉取，不必先 clone）：
 
 ```sh
-dsh plugin --profile <name> add github:ac-c-cc/dsh-token-ledger
+dsh plugin --profile <name> add github:ac-c-cc/dsh-usage-ledger
 ```
 
 本仓库内是安装副本，也可以 `dsh plugin --profile <name> add <本目录绝对路径>`；从旧包名升级时先 `remove` 再 `add`。
