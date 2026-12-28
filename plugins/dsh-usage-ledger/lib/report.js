@@ -1,12 +1,12 @@
 /**
- * Cross-session aggregation for the dsh-usage-ledger general ledger.
+ * Cross-session aggregation for the dsh-token-ledger general ledger.
  *
  * The JSONL file is the durable source: it keeps every settled Turn, including
  * Turns from Sessions that no longer exist. This module is pure: the Host reads
  * the file, prices each Turn with the active price table, and supplies the
  * session header/title map that separates live Sessions from deleted ones.
  *
- * @module dsh-usage-ledger/report
+ * @module dsh-token-ledger/report
  */
 
 const TOKEN_KEYS = ['uncachedInput', 'cacheRead', 'cacheWrite', 'output']

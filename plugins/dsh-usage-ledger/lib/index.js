@@ -1,5 +1,5 @@
 /**
- * dsh-usage-ledger — per-Turn token + cost ledger for the DeepSeek Harness Host.
+ * dsh-token-ledger — per-Turn token + cost ledger for the DeepSeek Harness Host.
  *
  * Two halves share one fold of the durable `session/event` stream:
  *
@@ -14,7 +14,7 @@
  * keeps tokens only, and `wire.view` adds the money, which is why editing the
  * price table reprices every row without replaying any session.
  *
- * @module dsh-usage-ledger
+ * @module dsh-token-ledger
  */
 
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'

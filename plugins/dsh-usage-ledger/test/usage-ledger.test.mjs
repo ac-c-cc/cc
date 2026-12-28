@@ -1,5 +1,5 @@
 /**
- * Unit tests for dsh-usage-ledger: drive `apply()` with a fake cordis context and
+ * Unit tests for dsh-token-ledger: drive `apply()` with a fake cordis context and
  * synthetic durable Session events, then read the ledger file back.
  *
  * Run with: node --test test/
