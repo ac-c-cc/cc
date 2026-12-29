@@ -11,3 +11,17 @@
 
 标识文件：`.agent-autopush.json`（本机标识，已排除出 git）。
 <!-- agent-autopush:end -->
+
+<!-- pre-push-gate:begin -->
+## 推送前审核
+
+本仓库带一个 `pre-push` 钩子（`.githooks/pre-push`），首次克隆后执行一次：
+
+```sh
+git config core.hooksPath .githooks
+```
+
+它拦下：非快进推送（禁止 force push）、`.exe`/`.dll`/`.bak`/`.log`/`.env`/私钥类文件、单文件超过 1 MB、疑似密钥内容（`sk-`、`ghp_`、`AKIA`、私钥头、明文 password/token）。
+
+临时绕过：`SKIP_PRE_PUSH=1 git push`。
+<!-- pre-push-gate:end -->

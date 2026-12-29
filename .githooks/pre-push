@@ -1,0 +1,98 @@
+#!/bin/sh
+# 推送前审核：拦下非快进推送、编译产物、备份文件、超大文件与疑似密钥。
+#
+# 启用（每个克隆执行一次）：git config core.hooksPath .githooks
+# 临时绕过：SKIP_PRE_PUSH=1 git push
+#
+# 退出码 1 会中止本次推送；输出只列出被拦的文件与原因。
+
+set -u
+
+zero=0000000000000000000000000000000000000000
+max_bytes=1048576
+blocked=0
+
+block() {
+  printf '  ✗ %s：%s\n' "$1" "$2" >&2
+  blocked=1
+}
+
+# 二进制/备份/日志类文件不进远程；源码与文本不受影响。
+is_forbidden_name() {
+  case "$1" in
+    *.exe|*.dll|*.so|*.dylib|*.msi|*.bin|*.o|*.obj|*.pdb) return 0 ;;
+    *.bak|*.bak-*|*.orig|*.rej) return 0 ;;
+    *.log|*.tmp) return 0 ;;
+    .env|.env.*) return 0 ;;
+    id_rsa|id_ed25519|*.pem|*.pfx|*.p12) return 0 ;;
+  esac
+  return 1
+}
+
+is_text() {
+  case "$1" in
+    *.js|*.mjs|*.cjs|*.ts|*.json|*.md|*.yml|*.yaml|*.sh|*.ps1|*.psm1|*.vbs|*.bat|*.cmd|*.py|*.cs|*.txt|*.xml|*.html|*.css) return 0 ;;
+  esac
+  return 1
+}
+
+scan_commit() {
+  commit=$1
+  files=$(git diff-tree -r --root --no-commit-id --name-only --diff-filter=ACMR "$commit" 2>/dev/null)
+  [ -z "$files" ] && return 0
+
+  old_ifs=$IFS
+  IFS='
+'
+  for file in $files; do
+    if is_forbidden_name "$file"; then
+      block "$file" "编译产物/备份/日志或敏感文件，不应提交"
+      continue
+    fi
+
+    size=$(git cat-file -s "$commit:$file" 2>/dev/null || echo 0)
+    if [ "$size" -gt "$max_bytes" ]; then
+      block "$file" "文件 ${size} 字节，超过 1 MB 上限"
+      continue
+    fi
+
+    is_text "$file" || continue
+    hits=$(git cat-file -p "$commit:$file" 2>/dev/null |
+      grep -nE 'AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(password|passwd|secret|token)[[:space:]]*[:=][[:space:]]*["'"'"'][^"'"'"']{8,}' |
+      head -3)
+    [ -n "$hits" ] && block "$file" "疑似密钥或凭据：$(printf '%s' "$hits" | cut -c1-90 | tr '\n' ' ')"
+  done
+  IFS=$old_ifs
+}
+
+if [ "${SKIP_PRE_PUSH:-0}" = "1" ]; then
+  echo "pre-push: SKIP_PRE_PUSH=1，跳过审核" >&2
+  exit 0
+fi
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue
+
+  if [ "$remote_sha" = "$zero" ]; then
+    commits=$(git rev-list "$local_sha" --not --remotes 2>/dev/null | head -50)
+  elif ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+    printf '✗ pre-push: %s 不是快进推送，拒绝执行（请先 pull --rebase，禁止 force push）\n' "$remote_ref" >&2
+    blocked=1
+    continue
+  else
+    commits=$(git rev-list "$remote_sha..$local_sha" 2>/dev/null)
+  fi
+
+  [ -z "$commits" ] && continue
+  for commit in $commits; do
+    scan_commit "$commit"
+  done
+done
+
+if [ "$blocked" -ne 0 ]; then
+  printf '\npre-push: 审核未通过，已中止推送。\n' >&2
+  printf '  处理方式：移除上述文件、改用占位符或环境变量；确需推送可临时 SKIP_PRE_PUSH=1 git push。\n' >&2
+  exit 1
+fi
+
+echo "pre-push: 审核通过"
