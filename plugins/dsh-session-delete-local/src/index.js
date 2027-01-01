@@ -407,9 +407,29 @@ function listTrashEntries() {
     for (const dirent of fs.readdirSync(root, { withFileTypes: true })) {
       if (!dirent.isDirectory()) continue
       const manifest = readJsonFile(path.join(root, dirent.name, 'manifest.json'))
+      if (
+        manifest?.kind === 'turn'
+        && typeof manifest.sessionId === 'string'
+        && Number.isSafeInteger(manifest.turn)
+      ) {
+        entries.push({
+          id: manifest.id || dirent.name,
+          kind: 'turn',
+          createdAt: manifest.createdAt || 0,
+          rootSessionId: manifest.sessionId,
+          sessionId: manifest.sessionId,
+          title: manifest.title || '',
+          turn: manifest.turn,
+          removedEvents: Number.isSafeInteger(manifest.removedEvents) ? manifest.removedEvents : 0,
+          sessionCount: 1,
+          sessions: [{ sessionId: manifest.sessionId, title: manifest.title || '', hasFiles: false }],
+        })
+        continue
+      }
       if (!manifest || !Array.isArray(manifest.sessions)) continue
       entries.push({
         id: manifest.id || dirent.name,
+        kind: 'session',
         createdAt: manifest.createdAt || 0,
         rootSessionId: manifest.rootSessionId || '',
         title: manifest.title || manifest.sessions[0]?.title || '',
@@ -450,12 +470,38 @@ function announceRestored(ctx, sessionIds) {
   })()
 }
 
-async function restoreTrashEntry(ctx, trashId) {
+async function restoreTrashEntry(ctx, trashId, turnTrash) {
   if (!isSafeTrashId(trashId)) throw new DeleteError('invalid trash id', 400)
   const entryDir = trashEntryDir(trashId)
   const manifest = readJsonFile(path.join(entryDir, 'manifest.json'))
-  if (!manifest || !Array.isArray(manifest.sessions) || manifest.sessions.length === 0) {
+  const isTurn = manifest?.kind === 'turn'
+  if (
+    !manifest
+    || (isTurn
+      ? typeof manifest.sessionId !== 'string' || !Number.isSafeInteger(manifest.turn)
+      : !Array.isArray(manifest.sessions) || manifest.sessions.length === 0)
+  ) {
     throw new DeleteError('trash entry not found', 404)
+  }
+  if (isTurn) {
+    if (!turnTrash || typeof turnTrash.restoreTurn !== 'function') {
+      throw new DeleteError('turn restore unavailable', 500)
+    }
+    let result
+    try {
+      result = await turnTrash.restoreTurn(entryDir, manifest)
+    } catch (e) {
+      throw e instanceof DeleteError ? e : new DeleteError(e?.message ?? String(e), Number.isInteger(e?.status) ? e.status : 500)
+    }
+    try { fs.rmSync(entryDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    return {
+      kind: 'turn',
+      restored: [result.sessionId],
+      sessionId: result.sessionId,
+      turn: result.turn,
+      warnings: [],
+      detail: result,
+    }
   }
   const restored = []
   const warnings = []
@@ -609,7 +655,7 @@ function readBody(req) {
 // registers when the service exists or appears later (ctx.inject child).
 
 function apply(ctx) {
-  function registerHttp(host, targetCtx) {
+  function registerHttp(host, targetCtx, turnTrash) {
     const addRoute = (routePath, handler) => {
       targetCtx.effect(() => host.register({ kind: 'exact', path: routePath, handler }))
     }
@@ -644,7 +690,7 @@ function apply(ctx) {
       return args
     }
     const sendError = (res, e) => {
-      const status = e instanceof DeleteError && e.status ? e.status : 500
+      const status = Number.isInteger(e?.status) && e.status >= 400 && e.status <= 599 ? e.status : 500
       sendJson(res, status, {
         error: e.message,
         ...(Array.isArray(e.removed) && e.removed.length > 0 ? { removed: e.removed } : {}),
@@ -681,7 +727,7 @@ function apply(ctx) {
       const args = await readArgs(req, res)
       if (args === null) return
       try {
-        sendJson(res, 200, { ok: true, ...(await restoreTrashEntry(ctx, String(args.trashId || '').trim())) })
+        sendJson(res, 200, { ok: true, ...(await restoreTrashEntry(ctx, String(args.trashId || '').trim(), turnTrash)) })
       } catch (e) {
         sendError(res, e)
       }
@@ -710,8 +756,8 @@ function apply(ctx) {
   }
 
   ctx.inject(['webServer', 'sessionPersistence', 'sessions', 'agents'], (sub) => {
-    registerHttp(sub.webServer, sub)
-    registerTurnDeletion(sub)
+    const turnTrash = registerTurnDeletion(sub)
+    registerHttp(sub.webServer, sub, turnTrash)
   })
 }
 

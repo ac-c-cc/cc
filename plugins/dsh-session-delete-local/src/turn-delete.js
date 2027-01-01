@@ -9,11 +9,14 @@
  */
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import {
   TidyLogError,
   decodeSessionLog,
   encodeSessionLog,
   planTurnDeletion,
+  planTurnRestore,
   scanZstdFrames,
 } from '../host/log.js'
 import {
@@ -26,6 +29,7 @@ import {
   installAgentTracker,
   removeSessionDirectory,
   resolveLogLocation,
+  sessionIdVariants,
   sessionsRoot,
   stopLiveAgent,
   writeFileAtomic,
@@ -42,6 +46,60 @@ function service(ctx, name) {
   } catch {
     return undefined
   }
+}
+
+function trashRoot() {
+  const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+  return path.join(home, 'session-trash')
+}
+
+function readProjectionTitle(ctx, sessionId) {
+  const storage = service(ctx, 'storageDomain')
+  const projection = storage?.get?.('session_projcache')
+  if (!projection || typeof projection.table !== 'function') return ''
+  try {
+    const table = projection.table('sessions')
+    for (const variant of sessionIdVariants(sessionId)) {
+      const record = table.get(variant)
+      const title = record?.rows?.title?.val ?? record?.record?.rows?.title?.val
+      if (typeof title === 'string' && title) return title
+    }
+  } catch { /* projection cache absent or closed */ }
+  return ''
+}
+
+function sameSessionId(left, right) {
+  return left === right || `session-${left}` === right || `session-${right}` === left
+}
+
+/** Persist the pre-delete log in the recycle bin before the rewrite starts. */
+function createTurnTrashEntry(ctx, sessionId, turn, original, removedEvents) {
+  const safeId = sessionId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120)
+  const base = `${Date.now()}-turn-${turn}-${safeId}`
+  let trashId = base
+  let entryDir = path.join(trashRoot(), trashId)
+  for (let suffix = 2; fs.existsSync(entryDir); suffix += 1) {
+    trashId = `${base}-${suffix}`
+    entryDir = path.join(trashRoot(), trashId)
+  }
+  const manifest = {
+    id: trashId,
+    kind: 'turn',
+    createdAt: Date.now(),
+    sessionId,
+    turn,
+    title: readProjectionTitle(ctx, sessionId),
+    removedEvents,
+  }
+  try {
+    fs.mkdirSync(entryDir, { recursive: true })
+    fs.writeFileSync(path.join(entryDir, 'original.jsonl.zstd'), original)
+    fs.writeFileSync(path.join(entryDir, 'manifest.json'), JSON.stringify(manifest, null, 2))
+  } catch (error) {
+    try { fs.rmSync(entryDir, { recursive: true, force: true }) } catch { /* best effort */ }
+    throw new TidyError('trash-failed', `无法写入回收站，未删除任何内容：${error?.message ?? String(error)}`, 500)
+  }
+  return { id: trashId, dir: entryDir, manifest }
 }
 
 function sendJson(response, status, value) {
@@ -290,6 +348,7 @@ async function deleteTurn(ctx, tracker, sessionId, turn) {
     throw failure
   }
   let written = false
+  let trashEntry
   try {
     // Stopping a live agent may append its closing events; replan from the
     // exact bytes that will be replaced.
@@ -301,6 +360,7 @@ async function deleteTurn(ctx, tracker, sessionId, turn) {
     if (!current.equals(attempt.original)) {
       throw new TidyError('rewrite-failed', '会话在停止过程中持续变化，未删除任何内容。', 409)
     }
+    trashEntry = createTurnTrashEntry(ctx, sessionId, turn, attempt.original, attempt.plan.removedEvents)
     await backupSessionLog(location.root, sessionId, `turn-${turn}`, attempt.original)
     await writeFileAtomic(location.file, attempt.next)
     written = true
@@ -313,12 +373,17 @@ async function deleteTurn(ctx, tracker, sessionId, turn) {
       throw new Error('rewritten log bytes do not match the validated artifact')
     }
   } catch (error) {
+    let rollbackFailed = false
     if (written) {
       try {
         await writeFileAtomic(location.file, attempt.original)
       } catch {
-        /* the backup under the plugin work area remains restorable */
+        rollbackFailed = true
+        /* the backup and recycle-bin entry remain restorable */
       }
+    }
+    if (trashEntry && !rollbackFailed) {
+      try { fs.rmSync(trashEntry.dir, { recursive: true, force: true }) } catch { /* leave for manual recovery */ }
     }
     const failure = error instanceof TidyError
       ? error
@@ -332,7 +397,109 @@ async function deleteTurn(ctx, tracker, sessionId, turn) {
     sessionId,
     turn,
     stopped,
+    trashId: trashEntry.id,
     removedEvents: attempt.plan.removedEvents,
+    remainingEvents: attempt.plan.events.length,
+  }
+}
+
+/** Restore a trashed turn into its still-existing session log. */
+async function restoreTurnTrash(ctx, tracker, entryDir, manifest) {
+  const sessionId = requireSessionId(manifest.sessionId)
+  const turn = requireTurn(manifest.turn)
+  const persistence = service(ctx, 'sessionPersistence') ?? ctx.sessionPersistence
+  const sessions = service(ctx, 'sessions') ?? ctx.sessions
+  const snapshot = await persistence.stat(sessionId).catch(() => undefined)
+  if (snapshot === undefined) {
+    throw new TidyError('session-not-found', '原会话已不存在，无法恢复这一轮。', 404)
+  }
+  const location = await resolveLogLocation(ctx, sessionId)
+  let archived
+  try {
+    archived = decodeSessionLog(await fsp.readFile(path.join(entryDir, 'original.jsonl.zstd')))
+    planTurnDeletion(archived.events, turn)
+  } catch (error) {
+    throw mapLogError(error)
+  }
+  if (!sameSessionId(archived.header.id, sessionId)) {
+    throw new TidyError('restore-conflict', '回收站条目的会话标识与原始日志不一致，未恢复任何内容。', 409)
+  }
+
+  const buildRestore = async () => {
+    const currentBytes = await fsp.readFile(location.file)
+    let current
+    try {
+      current = decodeSessionLog(currentBytes)
+    } catch (error) {
+      throw mapLogError(error)
+    }
+    if (!sameSessionId(current.header.id, sessionId)) {
+      throw new TidyError('restore-conflict', '当前会话标识与回收站条目不一致，未恢复任何内容。', 409)
+    }
+    let plan
+    try {
+      plan = planTurnRestore(archived.events, current.events, turn)
+    } catch (error) {
+      throw mapLogError(error)
+    }
+    try {
+      verifyReplay(ctx, sessionId, plan.events, current.header)
+    } catch (error) {
+      throw new TidyError('verify-failed', `恢复后重放校验失败，未恢复任何内容：${error?.message ?? String(error)}`, 409)
+    }
+    const next = encodeSessionLog(current.headerLine, plan.events)
+    return { currentBytes, plan, next }
+  }
+
+  let attempt = await buildRestore()
+  const stopped = await stopLiveAgent(ctx, tracker, sessionId)
+  const coldDetached = await detachColdSession(ctx, sessionId)
+  if (!coldDetached && sessions.get(sessionId) !== undefined) {
+    const failure = new TidyError(
+      'live-untracked',
+      '该会话在宿主内存中仍被占用且无法安全摘载，未恢复任何内容。请重启 DeepSeek Harness 后重试。',
+      409,
+    )
+    failure.stopped = stopped
+    throw failure
+  }
+  let written = false
+  try {
+    let current = await fsp.readFile(location.file)
+    for (let round = 0; round < 2 && !current.equals(attempt.currentBytes); round += 1) {
+      attempt = await buildRestore()
+      current = await fsp.readFile(location.file)
+    }
+    if (!current.equals(attempt.currentBytes)) {
+      throw new TidyError('restore-conflict', '会话在恢复过程中持续变化，未恢复任何内容。', 409)
+    }
+    await backupSessionLog(location.root, sessionId, `before-restore-turn-${turn}`, attempt.currentBytes)
+    await writeFileAtomic(location.file, attempt.next)
+    written = true
+    const landed = await fsp.readFile(location.file)
+    if (!landed.equals(attempt.next)) {
+      throw new Error('restored log bytes do not match the validated artifact')
+    }
+  } catch (error) {
+    if (written) {
+      try {
+        await writeFileAtomic(location.file, attempt.currentBytes)
+      } catch { /* the safety backup remains restorable */ }
+    }
+    const failure = error instanceof TidyError
+      ? error
+      : new TidyError('restore-failed', `恢复会话日志失败，已回滚：${error?.message ?? String(error)}`, 500)
+    failure.stopped = stopped
+    throw failure
+  }
+
+  await dropProjectionCache(ctx, sessionId, location.root)
+  return {
+    sessionId,
+    turn,
+    stopped,
+    restoredEvents: attempt.plan.restoredEvents,
+    appendedEvents: attempt.plan.appendedEvents,
     remainingEvents: attempt.plan.events.length,
   }
 }
@@ -377,4 +544,10 @@ export function registerTurnDeletion(ctx) {
       }),
     'session-delete: delete turn route',
   )
+  return {
+    restoreTurn: (entryDir, manifest) =>
+      withLock(requireSessionId(manifest.sessionId), () => restoreTurnTrash(ctx, tracker, entryDir, manifest)),
+  }
 }
+
+export { createTurnTrashEntry, restoreTurnTrash }

@@ -19,6 +19,7 @@ import {
   decodeSessionLog,
   encodeSessionLog,
   planTurnDeletion,
+  planTurnRestore,
   readSessionHeader,
   scanZstdFrames,
 } from './log.js'
@@ -73,6 +74,15 @@ function fails(fn, code) {
     assert.equal(error.code, code)
     return true
   })
+}
+
+/** Mirror the host rewrite: plan a deletion, then renumber later turns. */
+function deletedEvents(events, turn) {
+  const plan = planTurnDeletion(events, turn)
+  for (const event of plan.events) {
+    if (event.data && Number.isSafeInteger(event.data.turn) && event.data.turn > turn) event.data.turn -= 1
+  }
+  return plan
 }
 
 function headerLineFor(overrides = {}) {
@@ -533,4 +543,124 @@ test('encodeSessionLog refuses malformed arguments with invalid-request', () => 
   fails(() => encodeSessionLog(headerLine, 'not an array'), 'invalid-request')
   fails(() => encodeSessionLog(headerLine, [null]), 'invalid-request')
   fails(() => encodeSessionLog(headerLine, [[1, 2]]), 'invalid-request')
+})
+
+test('planTurnRestore round-trips a middle-turn deletion without changing the original', () => {
+  const events = baseEvents()
+  events.push(
+    row(18, 'session/title', { headerSeq: 10 }, {
+      sourceEventSeqs: [11],
+      surfaceOp: { op: 'replace', startSeq: 12, endSeq: 13 },
+    }),
+    row(19, 'deliverables/presented', {}, { surfaceOp: { op: 'replace', startSeq: 0, endSeq: 12 } }),
+  )
+  const before = JSON.stringify(events)
+  const deleted = deletedEvents(events, 1)
+  const beforeDelete = JSON.stringify(deleted.events)
+  const restored = planTurnRestore(events, deleted.events, 1)
+  assert.deepEqual(restored.events, events)
+  assert.equal(restored.restoredEvents, deleted.removedEvents)
+  assert.equal(restored.appendedEvents, 0)
+  assert.equal(JSON.stringify(events), before, 'original input must not be mutated')
+  assert.equal(JSON.stringify(deleted.events), beforeDelete, 'current input must not be mutated')
+})
+
+test('planTurnRestore reinserts the deleted turn before turns appended afterwards', () => {
+  const events = baseEvents()
+  const deleted = deletedEvents(events, 1)
+  const base = deleted.events.length
+  const appended = [
+    row(base, 'turn/start', { turn: 3 }),
+    row(base + 1, 'user/message', { turn: 3, text: 'after deletion' }),
+    row(base + 2, 'tool/call', { turn: 3, step: 1 }),
+    row(base + 3, 'tool/result', { turn: 3, step: 1 }, { sourceEventSeqs: [base + 2] }),
+    row(base + 4, 'turn/end', { turn: 3 }),
+  ]
+  const current = [...deleted.events, ...appended]
+  const restored = planTurnRestore(events, current, 1)
+  assert.equal(restored.restoredEvents, 6)
+  assert.equal(restored.appendedEvents, 5)
+  assert.ok(restored.events.every((event, index) => event.seq === index))
+  assert.equal(restored.events.length, events.length + appended.length)
+  // The original turns are intact, and the new turn moved from 3 to 4.
+  assert.deepEqual(restored.events.slice(0, events.length), events)
+  const newTurn = restored.events.slice(events.length)
+  assert.ok(newTurn.every((event) => event.data.turn === 4))
+  const result = newTurn.find((event) => event.type === 'tool/result')
+  assert.deepEqual(result.sourceEventSeqs, [events.length + 2])
+})
+
+test('planTurnRestore remaps seq references on turns appended after deletion', () => {
+  const events = baseEvents()
+  events.push(
+    row(18, 'session-log-deepseek/delivery-accepted', { throughSeq: 12 }),
+    row(19, 'session/title', { title: 't', messageSeqs: [0, 3, 12] }),
+  )
+  const deleted = deletedEvents(events, 1)
+  const base = deleted.events.length
+  const current = [
+    ...deleted.events,
+    row(base, 'turn/start', { turn: 3 }),
+    row(base + 1, 'user/message', { turn: 3, text: 'after' }),
+    row(base + 2, 'session-log-deepseek/delivery-accepted', { throughSeq: base }),
+    row(base + 3, 'session/title', { title: 'new', messageSeqs: [0, base + 1, base] }),
+    row(base + 4, 'turn/end', { turn: 3 }),
+  ]
+  const restored = planTurnRestore(events, current, 1)
+  const suffix = restored.events.slice(events.length)
+  assert.equal(suffix[2].data.throughSeq, events.length)
+  assert.deepEqual(suffix[3].data.messageSeqs, [0, events.length + 1, events.length])
+})
+
+test('planTurnRestore round-trips a turn that consumed earlier queued messages', () => {
+  const events = [
+    row(0, 'agent/inbox/spliced', {
+      target: 'next-turn',
+      start: 0,
+      inserted: [{ id: 'a', content: [] }],
+    }),
+    row(1, 'turn/start', { turn: 1 }),
+    row(2, 'agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] }),
+    row(3, 'user/message', { turn: 1, id: 'a', content: [] }),
+    row(4, 'turn/end', { turn: 1 }),
+    row(5, 'turn/start', { turn: 2 }),
+    row(6, 'user/message', { turn: 2 }),
+    row(7, 'turn/end', { turn: 2 }),
+  ]
+  const deleted = deletedEvents(events, 1)
+  assert.equal(deleted.removedEvents, 5)
+  const restored = planTurnRestore(events, deleted.events, 1)
+  assert.deepEqual(restored.events, events)
+  assert.equal(restored.restoredEvents, 5)
+})
+
+test('planTurnRestore refuses when the session changed after the deletion', () => {
+  const events = baseEvents()
+  const deleted = deletedEvents(events, 1)
+  const changed = structuredClone(deleted.events)
+  changed[0].data.title = 'renamed after delete'
+  fails(() => planTurnRestore(events, changed, 1), 'restore-conflict')
+})
+
+test('planTurnRestore refuses restoring into a session where another turn was deleted', () => {
+  const events = baseEvents()
+  const once = deletedEvents(events, 1).events
+  const twice = deletedEvents(once, 1).events
+  fails(() => planTurnRestore(events, twice, 1), 'restore-conflict')
+})
+
+test('planTurnRestore works for deleting the last turn and for a later appended turn', () => {
+  const events = baseEvents()
+  const deleted = deletedEvents(events, 3)
+  const restored = planTurnRestore(events, deleted.events, 3)
+  assert.deepEqual(restored.events, events)
+  const current = [
+    ...deleted.events,
+    row(deleted.events.length, 'turn/start', { turn: 3 }),
+    row(deleted.events.length + 1, 'user/message', { turn: 3, text: 'replacement' }),
+    row(deleted.events.length + 2, 'turn/end', { turn: 3 }),
+  ]
+  const merged = planTurnRestore(events, current, 3)
+  assert.ok(merged.events.slice(events.length).every((event) => event.data.turn === 4))
+  assert.ok(merged.events.every((event, index) => event.seq === index))
 })

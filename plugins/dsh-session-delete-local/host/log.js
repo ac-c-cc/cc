@@ -14,6 +14,7 @@
  * @module dsh-session-tidy/log
  */
 import { Buffer } from 'node:buffer'
+import { isDeepStrictEqual } from 'node:util'
 import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 
 /** Little-endian magic number of one Zstandard frame (`0xFD2FB528`). */
@@ -556,7 +557,151 @@ export function planTurnDeletion(events, turn) {
   }
 
   assertInboxHistory(shiftedEvents)
-  return { startSeq, endSeq, removedEvents: removed.size, events: shiftedEvents, shifted: removed.size }
+  return {
+    startSeq,
+    endSeq,
+    removedSeqs,
+    removedEvents: removed.size,
+    events: shiftedEvents,
+    shifted: removed.size,
+  }
+}
+
+/**
+ * Plan the restore of one turn previously removed by `planTurnDeletion`.
+ *
+ * `originalEvents` is the complete log captured when the turn was deleted.
+ * `currentEvents` is the live log now: it must begin with exactly the
+ * post-deletion survivor events. Events appended after that prefix are kept
+ * and shifted into the restored numbering (seqs, references and turn numbers).
+ * If the session was changed in any other way since the deletion, restoring
+ * cannot be merged safely and is refused with `restore-conflict`.
+ *
+ * @param {Array<Record<string, any>>} originalEvents Events before deletion.
+ * @param {Array<Record<string, any>>} currentEvents Current events on disk.
+ * @param {number} turn The original turn number that was removed.
+ * @returns {{events: Array<Record<string, any>>, restoredEvents: number, appendedEvents: number}}
+ */
+export function planTurnRestore(originalEvents, currentEvents, turn) {
+  if (!Array.isArray(originalEvents) || !Array.isArray(currentEvents)) {
+    throw new TidyLogError('invalid-request', 'events 必须是事件数组。')
+  }
+  let original
+  let current
+  try {
+    original = structuredClone(originalEvents)
+    current = structuredClone(currentEvents)
+  } catch (error) {
+    throw new TidyLogError('invalid-request', 'events 含有无法克隆的值（事件必须是纯 JSON 数据）。', {
+      cause: error,
+    })
+  }
+  assertRowSeqs(original)
+  assertRowSeqs(current)
+  const deletion = planTurnDeletion(original, turn)
+  // The host renumbers later turns after planning, so the on-disk survivor
+  // prefix being compared has those turn numbers decremented by one.
+  const expected = deletion.events
+  for (const row of expected) {
+    if (isPlainObject(row.data) && Number.isSafeInteger(row.data.turn) && row.data.turn > turn) {
+      row.data.turn -= 1
+    }
+  }
+  for (let index = 0; index < current.length; index += 1) {
+    if (current[index].seq !== index) {
+      throw new TidyLogError('restore-conflict', '当前会话日志的 seq 已不连续，无法安全恢复该轮。')
+    }
+  }
+  if (
+    current.length < expected.length
+    || !isDeepStrictEqual(current.slice(0, expected.length), expected)
+  ) {
+    throw new TidyLogError('restore-conflict', '会话在删除本轮后已有其他改动，无法安全合并恢复该轮。')
+  }
+
+  const removedSeqs = deletion.removedSeqs
+  const inverseShift = (ref) => {
+    let result = ref
+    for (const removed of removedSeqs) {
+      if (removed <= result) result += 1
+      else break
+    }
+    return result
+  }
+
+  const appended = current.slice(expected.length).map((row) => {
+    for (const field of unknownSeqFields(row)) {
+      throw new TidyLogError(
+        'restore-conflict',
+        `新增事件 #${String(row.seq)} 携带本插件不认识的序列引用字段「${field}」，为避免损坏会话，未恢复该轮。`,
+      )
+    }
+    const data = isPlainObject(row.data) ? row.data : undefined
+    if (Array.isArray(row.sourceEventSeqs)) {
+      for (const ref of row.sourceEventSeqs) {
+        if (!Number.isSafeInteger(ref)) {
+          throw new TidyLogError('restore-conflict', `事件 #${String(row.seq)} 的 sourceEventSeqs 含非整数引用，无法安全恢复。`)
+        }
+      }
+    }
+    if (isPlainObject(row.surfaceOp)) {
+      for (const key of ['startSeq', 'endSeq']) {
+        const value = row.surfaceOp[key]
+        if (value !== undefined && !Number.isSafeInteger(value)) {
+          throw new TidyLogError('restore-conflict', `事件 #${String(row.seq)} 的 surfaceOp.${key} 不是整数，无法安全恢复。`)
+        }
+      }
+    }
+    if (data?.headerSeq !== undefined && !Number.isSafeInteger(data.headerSeq)) {
+      throw new TidyLogError('restore-conflict', `事件 #${String(row.seq)} 的 data.headerSeq 不是整数，无法安全恢复。`)
+    }
+    if (data?.throughSeq !== undefined && !Number.isSafeInteger(data.throughSeq)) {
+      throw new TidyLogError('restore-conflict', `事件 #${String(row.seq)} 的 data.throughSeq 不是整数，无法安全恢复。`)
+    }
+    if (data?.requestSeq !== undefined && !Number.isSafeInteger(data.requestSeq)) {
+      throw new TidyLogError('restore-conflict', `事件 #${String(row.seq)} 的 data.requestSeq 不是整数，无法安全恢复。`)
+    }
+    if (Array.isArray(data?.messageSeqs)) {
+      for (const ref of data.messageSeqs) {
+        if (!Number.isSafeInteger(ref)) {
+          throw new TidyLogError('restore-conflict', `事件 #${String(row.seq)} 的 data.messageSeqs 含非整数引用，无法安全恢复。`)
+        }
+      }
+    }
+    row.seq = inverseShift(row.seq)
+    if (Array.isArray(row.sourceEventSeqs)) {
+      row.sourceEventSeqs = row.sourceEventSeqs.map(inverseShift)
+    }
+    if (isPlainObject(row.surfaceOp)) {
+      for (const key of ['startSeq', 'endSeq']) {
+        const value = row.surfaceOp[key]
+        if (Number.isSafeInteger(value)) row.surfaceOp[key] = inverseShift(value)
+      }
+    }
+    if (data !== undefined) {
+      if (Number.isSafeInteger(data.headerSeq)) data.headerSeq = inverseShift(data.headerSeq)
+      if (Number.isSafeInteger(data.requestSeq)) data.requestSeq = inverseShift(data.requestSeq)
+      if (Number.isSafeInteger(data.throughSeq)) data.throughSeq = inverseShift(data.throughSeq)
+      if (Array.isArray(data.messageSeqs)) data.messageSeqs = data.messageSeqs.map(inverseShift)
+      if (Number.isSafeInteger(data.turn) && data.turn >= turn) data.turn += 1
+    }
+    return row
+  })
+
+  const events = [...original, ...appended]
+  for (let index = 0; index < events.length; index += 1) {
+    if (events[index].seq !== index) {
+      throw new TidyLogError('restore-conflict', '恢复后的事件 seq 不连续，已取消恢复。')
+    }
+  }
+  try {
+    assertInboxHistory(events)
+  } catch (error) {
+    throw new TidyLogError('restore-conflict', `恢复后的排队消息记录无法重放，未恢复该轮：${error.message}`, {
+      cause: error,
+    })
+  }
+  return { events, restoredEvents: removedSeqs.length, appendedEvents: appended.length }
 }
 
 /** Replay one inbox-splice event into the pending queues (shared by the guards below). */

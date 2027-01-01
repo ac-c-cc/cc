@@ -32,15 +32,16 @@ window.__ModuleLoader__.load({
       'dialog.failed': '删除失败',
       'menu.delete': '删除会话',
       'turn.delete': '删除本轮',
-      'dialog.turnTitle': '删除本轮？',
-      'dialog.turnConfirm': '删除本轮',
-      'dialog.turnDeleting': '正在删除本轮…',
+      'dialog.turnTitle': '删除本轮并移入回收站？',
+      'dialog.turnConfirm': '移入回收站',
+      'dialog.turnDeleting': '正在移入回收站…',
       'dialog.turnTarget': '目标轮次：',
-      'dialog.turnDesc': '该轮的用户消息、步骤、工具调用与回答将从会话日志中永久移除，后续轮次保留并自动顺延编号。若会话正在生成，会先停止当前工作。此操作无法恢复。',
+      'dialog.turnDesc': '该轮的用户消息、步骤、工具调用与回答将移入回收站并从会话日志中移除，后续轮次保留并自动顺延编号；可在「设置 → 回收站」恢复。若会话正在生成，会先停止当前工作。',
       'dialog.turnFailed': '删除本轮失败',
       'trash.button': '回收站',
       'trash.title': '回收站',
-      'trash.desc': '移入回收站的会话可在这里恢复；彻底删除后无法恢复。',
+      'trash.desc': '移入回收站的会话和单轮记录可在这里恢复；彻底删除后无法恢复。',
+      'trash.turnPrefix': '删除轮次：',
       'trash.empty': '回收站是空的',
       'trash.loading': '加载中…',
       'trash.restore': '恢复',
@@ -72,15 +73,16 @@ window.__ModuleLoader__.load({
       'dialog.failed': 'Delete failed',
       'menu.delete': 'Delete session',
       'turn.delete': 'Delete this turn',
-      'dialog.turnTitle': 'Delete this turn?',
-      'dialog.turnConfirm': 'Delete this turn',
-      'dialog.turnDeleting': 'Deleting this turn…',
+      'dialog.turnTitle': 'Delete this turn and move it to the Recycle Bin?',
+      'dialog.turnConfirm': 'Move to Recycle Bin',
+      'dialog.turnDeleting': 'Moving to Recycle Bin…',
       'dialog.turnTarget': 'Target turn: ',
-      'dialog.turnDesc': 'All messages, steps, tool calls and the answer of this turn are permanently removed from the session log. Later turns are kept and renumbered. If the session is generating, its current work is stopped first. This cannot be undone.',
+      'dialog.turnDesc': 'All messages, steps, tool calls and the answer of this turn are moved to the Recycle Bin and removed from the session log. Later turns are kept and renumbered; you can restore it from Settings → Recycle Bin. If the session is generating, its current work is stopped first.',
       'dialog.turnFailed': 'Delete turn failed',
       'trash.button': 'Recycle Bin',
       'trash.title': 'Recycle Bin',
-      'trash.desc': 'Sessions in the recycle bin can be restored here. Permanent deletion cannot be undone.',
+      'trash.desc': 'Deleted sessions and turns can be restored here. Permanent deletion cannot be undone.',
+      'trash.turnPrefix': 'Deleted turn: ',
       'trash.empty': 'The recycle bin is empty',
       'trash.loading': 'Loading…',
       'trash.restore': 'Restore',
@@ -504,6 +506,7 @@ window.__ModuleLoader__.load({
         order: 45,
         label: () => t('trash.title'),
         locale: NS,
+        inject: () => ({ resyncSession: resyncSessionInPlace }),
       }, TrashSettingsSection))
     }
 
@@ -689,7 +692,7 @@ window.__ModuleLoader__.load({
 
     // --- recycle bin (settings section) --------------------------------------------
 
-    function TrashSettingsSection({ t }) {
+    function TrashSettingsSection({ t, resyncSession }) {
       const [entries, setEntries] = useState([])
       const [loading, setLoading] = useState(true)
       const [busy, setBusy] = useState(null)
@@ -725,7 +728,10 @@ window.__ModuleLoader__.load({
           setBusy(null)
         }
       }
-      const restoreEntry = (id) => runAction(`restore:${id}`, () => trashPost('/__session-delete/trash/restore', { trashId: id }))
+      const restoreEntry = (entry) => runAction(`restore:${entry.id}`, async () => {
+        await trashPost('/__session-delete/trash/restore', { trashId: entry.id })
+        if (entry.kind === 'turn' && typeof resyncSession === 'function') await resyncSession(entry.sessionId)
+      })
       const purgeEntry = (id) => runAction(`purge:${id}`, () => trashPost('/__session-delete/trash/purge', { trashId: id }))
       const clearAll = () => runAction('clear', () => trashPost('/__session-delete/trash/clear', {}))
 
@@ -763,7 +769,9 @@ window.__ModuleLoader__.load({
       const rows = entries.map((entry) => {
         const title = entry.title || entry.sessions?.[0]?.title || t('trash.untitled')
         const when = entry.createdAt ? new Date(entry.createdAt).toLocaleString() : ''
-        const meta = `${when}${when ? ' · ' : ''}${entry.sessionCount} ${t('trash.sessions')}`
+        const meta = entry.kind === 'turn'
+          ? `${when}${when ? ' · ' : ''}${t('trash.turnPrefix')}${entry.turn}`
+          : `${when}${when ? ' · ' : ''}${entry.sessionCount} ${t('trash.sessions')}`
         return React.createElement('div', {
           key: entry.id,
           style: {
@@ -786,7 +794,7 @@ window.__ModuleLoader__.load({
             }, meta),
           ]),
           React.createElement('div', { key: 'actions', style: { display: 'flex', gap: 8, flex: 'none' } }, [
-            miniButton(false, Boolean(busy), () => restoreEntry(entry.id), busy === `restore:${entry.id}` ? t('trash.restoring') : t('trash.restore')),
+            miniButton(false, Boolean(busy), () => restoreEntry(entry), busy === `restore:${entry.id}` ? t('trash.restoring') : t('trash.restore')),
             miniButton(true, Boolean(busy), () => setConfirm({ kind: 'purge', id: entry.id }), t('trash.purge')),
           ]),
         ])

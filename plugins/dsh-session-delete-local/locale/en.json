@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Session Delete",
-    "description": "Delete a whole session to the recycle bin, or permanently remove one completed turn from its log — both behind confirmation."
+    "description": "Delete a whole session or one completed turn to the recycle bin. Both can be restored from the bin."
   }
 }
